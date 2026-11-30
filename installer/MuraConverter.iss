@@ -1,6 +1,6 @@
 ﻿; Inno Setup script for Mura Converter. Built by build.ps1.
 #define AppName "Mura Converter"
-#define AppVersion "2.3.1"
+#define AppVersion "2.4.0"
 #define AppExe "MuraConverter.exe"
 
 [Setup]
