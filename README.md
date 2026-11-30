@@ -23,13 +23,17 @@ I do **not endorse** or take **any responsibility** for how others use this tool
 - Preview before downloading: thumbnail, title, channel and duration
 - Download queue: paste several links in a row and they download one after another
 - Whole playlists in one go, saved into their own numbered folder
-- Trim: pick a section with a two-handle bar or type the times (e.g. 1:20 → 2:45); only that part is downloaded
+- Trim: pick a section with a two-handle bar or type the times (e.g. 1:20 → 2:45), and see the frame at each end (and under the handle while you drag it); only that part is downloaded
+- Cover from video: for MP3 and M4A, pick any frame of the video as the cover instead of the thumbnail
+- Subtitles: embedded in the video, in your Windows language and English, when the video has them
 - Works with YouTube, TikTok, Instagram, X, Twitch, SoundCloud, Vimeo and [many more](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md)
 - Auto-pastes copied links (on launch and when the window gets focus); drag & drop; Enter to download
 - Windows notification when a download finishes in the background
 - Explorer right-click menu: **"Download copied link with Mura"** downloads the copied link straight into that folder, without opening the window
 - Powered by bundled [yt-dlp](https://github.com/yt-dlp/yt-dlp) + FFmpeg, auto-updated daily so it keeps working when YouTube changes
 - MP4 prefers H.264 + AAC so files play everywhere; MKV/WebM keep the best streams as-is. No re-encoding (fast)
+- Clear error messages (private, age-restricted, removed, no connection…) and one-click retry; leftover partial files are cleaned up
+- Light or dark like Windows, in Mura red
 - Remembers your format, quality and output folder (default `Downloads\Mura`)
 
 ---
@@ -42,7 +46,47 @@ Download `MuraSetup.exe` from [Releases](https://github.com/VitomDev/Mura-Conver
 
 - Per-user install, no admin rights and no .NET needed
 
-Optional: installing [Deno](https://deno.com) (`winget install DenoLand.Deno`) lets yt-dlp see every YouTube format; it is picked up automatically.
+Optional: installing [Deno](https://deno.com) (`winget install DenoLand.Deno`) lets yt-dlp see every YouTube format. Mura points it out on YouTube links when it is missing, can install it for you, and picks it up without a restart.
+
+---
+
+## 🖱️ Usage
+
+| Action | How |
+| --- | --- |
+| Download | Copy a link (it pastes itself when Mura gets focus), choose **Video** or **Audio**, then **Download** or `Enter` |
+| Several links | Keep pasting and downloading: each one joins the queue and they download one after another |
+| A whole playlist | Paste a playlist link and tick **Download the whole playlist** |
+| Only a part | Tick **Trim**, drag the two handles or type the times (`1:20`, `1:02:30`); the frames above show where each end falls, and the bubble shows the frame under the handle as you drag. Arrow keys nudge the selected handle by 1 s (`Shift`: 10 s) |
+| Subtitles | Tick **Subtitles** (video only). Trimmed clips are saved without them |
+| Choose the cover | In **Audio** with MP3 or M4A, tick **Cover from video** and drag the handle to the frame you want |
+| Retry a failed download | ↻ next to it in the queue; hover the error to see yt-dlp's own message |
+| Cancel or remove | ✕ next to it in the queue |
+| Find the file | 📂 next to a finished download, or **Open folder** |
+| Change where files go | Click the folder next to **Save to** |
+| From Explorer | Copy a link, right-click a folder (or inside one) → **Download copied link with Mura** |
+
+From a terminal: `MuraConverter.exe mp3 <link>` or `MuraConverter.exe mp4 <link>` downloads straight away without opening the window; `--clipboard` takes the copied link and `--dir <folder>` picks where it goes.
+
+Trimmed files end in *(trim)*. Playlists go into a folder named after the playlist, numbered in order.
+
+The frames for trimming and for the cover are read straight from a small stream of the video, a few kilobytes each: nothing is downloaded until you click **Download**.
+
+---
+
+## ⚡ Performance
+
+Measured on the development PC (Windows 11), with the window open and idle:
+
+| | |
+| --- | --- |
+| Idle CPU (60 s, window open) | ~0.6 s |
+| Memory, window open | 105 MB working set, 48 MB private |
+| Memory, minimized | 20 MB working set (Mura gives memory back when minimized and idle) |
+| Idle threads | 13 |
+| Installer / installed size | 125 MB / 388 MB (includes the .NET runtime, yt-dlp and FFmpeg) |
+
+Mura only runs while its window is open: no tray icon, no background service, nothing at startup.
 
 ---
 
@@ -54,7 +98,7 @@ Requirements: .NET 10 SDK and Inno Setup 6 (`winget install JRSoftware.InnoSetup
 .\build.ps1
 ```
 
-It downloads yt-dlp and FFmpeg into `Mura Converter/tools/` if missing, publishes the app and writes the installer to `dist/`.
+It downloads the pinned yt-dlp and FFmpeg builds into `Mura Converter/tools/` (checking their SHA-256 hashes), runs the tests in `tests/`, publishes the app and writes the installer to `dist/`. `-SkipTests` and `-SkipInstaller` leave those steps out.
 
 ---
 

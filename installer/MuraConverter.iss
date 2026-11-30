@@ -25,6 +25,7 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0.17763
 CloseApplications=yes
 
 [Tasks]
@@ -54,6 +55,11 @@ Name: "{userdesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopico
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+; Silent upgrades (e.g. from Vitool Box) start Mura again.
+Filename: "{app}\{#AppExe}"; Flags: nowait; Check: WizardSilent
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\tools"
+; Settings and leftover partial downloads.
+Type: filesandordirs; Name: "{userappdata}\MuraConverter"
+Type: filesandordirs; Name: "{localappdata}\Temp\MuraConverter"

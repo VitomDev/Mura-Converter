@@ -17,6 +17,25 @@ internal static class YtDlpService
 
     private static readonly string ToolsDir = Path.Combine(AppContext.BaseDirectory, "tools");
     private static readonly string YtDlpPath = Path.Combine(ToolsDir, "yt-dlp.exe");
+    private static readonly string FfmpegPath = Path.Combine(ToolsDir, "ffmpeg.exe");
+    // Partial downloads live here until they are finished and moved to the output folder.
+    private static readonly string TempDir = Path.Combine(Path.GetTempPath(), "MuraConverter");
+
+    /// <summary>
+    /// Deletes what canceled or failed downloads left behind. Only call it while nothing is downloading.
+    /// </summary>
+    public static void CleanTemp()
+    {
+        try
+        {
+            if (Directory.Exists(TempDir))
+                Directory.Delete(TempDir, recursive: true);
+        }
+        catch
+        {
+            // A file still in use (e.g. a yt-dlp that has not exited yet); try again next time.
+        }
+    }
 
     // Sites whose links get auto-pasted from the clipboard. Any other URL can still be pasted by hand.
     private static readonly string[] KnownHosts =
@@ -37,6 +56,68 @@ internal static class YtDlpService
             return false;
         var host = new Uri(text!.Trim()).Host.ToLowerInvariant();
         return KnownHosts.Any(h => host == h || host.EndsWith("." + h, StringComparison.Ordinal));
+    }
+
+    public static bool IsYouTube(string? url)
+    {
+        if (!LooksLikeUrl(url))
+            return false;
+        var host = new Uri(url!.Trim()).Host.ToLowerInvariant();
+        return host is "youtu.be" or "youtube.com" || host.EndsWith(".youtube.com", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// yt-dlp needs a JavaScript runtime (Deno) to see every YouTube format; without it some
+    /// qualities are missing. It finds Deno on the PATH, so that is what this checks too.
+    /// </summary>
+    public static bool HasDeno()
+    {
+        return CurrentPath().Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Any(dir =>
+            {
+                try { return File.Exists(Path.Combine(dir, "deno.exe")); }
+                catch { return false; }
+            });
+    }
+
+    /// <summary>
+    /// The PATH as Windows has it now (machine + user), plus Mura's own. A program installed while
+    /// Mura is open (e.g. Deno) is then found without restarting Mura.
+    /// </summary>
+    private static string CurrentPath()
+    {
+        var parts = new[]
+            {
+                Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.Machine),
+                Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.User),
+                Environment.GetEnvironmentVariable("PATH"),
+            }
+            .Where(p => !string.IsNullOrEmpty(p))
+            .SelectMany(p => Environment.ExpandEnvironmentVariables(p!).Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            .Distinct(StringComparer.OrdinalIgnoreCase);
+        return string.Join(';', parts);
+    }
+
+    /// <summary>
+    /// Subtitle languages to fetch: the Windows display language, then English. Exact codes only:
+    /// a pattern like "es.*" would also pull YouTube's machine translations ("es-en", "es-de"…),
+    /// one request each, and YouTube soon answers those with "429 Too Many Requests".
+    /// Manual subtitles win over auto-generated ones of the same language.
+    /// </summary>
+    public static string SubtitleLanguages(CultureInfo culture)
+    {
+        var languages = new List<string>();
+        var language = culture.TwoLetterISOLanguageName;
+        if (language is not ("en" or "iv" or ""))
+        {
+            languages.Add(language);
+            if (culture.Name.Contains('-'))
+                languages.Add(culture.Name);
+            if (language == "es")
+                languages.Add("es-419");
+        }
+        languages.AddRange(new[] { "en", "en-US", "en-GB" });
+        return string.Join(',', languages.Distinct(StringComparer.OrdinalIgnoreCase));
     }
 
     public static bool HasPlaylist(string url) =>
@@ -83,7 +164,9 @@ internal static class YtDlpService
             ThumbnailUrl: GetString(main, "thumbnail") ?? FirstThumbnail(main),
             IsPlaylist: isPlaylist && playlistCount is null or > 1,
             PlaylistCount: playlistCount,
-            PlaylistTitle: playlistTitle);
+            PlaylistTitle: playlistTitle,
+            Stream: video is { } v ? PickPreviewStream(v) : null,
+            CoverStream: video is { } c ? PickPreviewStream(c, maxHeight: 1080) : null);
     }
 
     /// <summary>Runs one queued download and returns the last file written.</summary>
@@ -95,77 +178,7 @@ internal static class YtDlpService
         EnsureTools();
         Directory.CreateDirectory(request.OutputFolder);
 
-        var trimmed = request.TrimStart.HasValue || request.TrimEnd.HasValue;
-        var name = trimmed ? "%(title).140B (recorte).%(ext)s" : "%(title).150B.%(ext)s";
-        var output = request.WholePlaylist ? "%(playlist_title,playlist_id).80B/%(playlist_index)03d - " + name : name;
-
-        var args = new List<string>
-        {
-            request.WholePlaylist ? "--yes-playlist" : "--no-playlist",
-            "--ignore-errors",
-            "--newline",
-            "--no-simulate",
-            "--progress",
-            "--encoding", "utf-8",
-            "--ffmpeg-location", ToolsDir,
-            "--concurrent-fragments", "4",
-            "--windows-filenames",
-            "--no-mtime",
-            "--paths", request.OutputFolder,
-            "--paths", "temp:" + Path.Combine(Path.GetTempPath(), "MuraConverter"),
-            "--output", output,
-            "--progress-template",
-            "download:" + ProgressTag + "%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s",
-            "--print", "before_dl:" + TitleTag + "%(playlist_index|)s|%(n_entries|)s|%(title)s",
-            "--print", "after_move:" + FileTag + "%(filepath)s",
-            "--embed-metadata",
-        };
-
-        if (request.Kind == MediaKind.Audio)
-        {
-            var codec = request.AudioFormat.ToString().ToLowerInvariant();
-            args.AddRange(new[] { "--format", "bestaudio/best", "--extract-audio", "--audio-format", codec });
-            if (request.AudioFormat != AudioFormat.Wav)
-            {
-                args.AddRange(new[] { "--audio-quality", request.Quality + "K" });
-                args.AddRange(new[] { "--embed-thumbnail", "--convert-thumbnails", "jpg" });
-            }
-        }
-        else
-        {
-            // Highest resolution up to the cap, never re-encoded. MP4 prefers H.264 + AAC so it plays
-            // everywhere; MKV takes the best streams as they are; WebM prefers VP9/AV1 + Opus and falls
-            // back to MKV when the site has no WebM streams (H.264 can't go in a WebM container).
-            var res = request.Quality > 0 ? $"res:{request.Quality}," : "";
-            var (sort, container) = request.VideoFormat switch
-            {
-                VideoFormat.Mkv => (res + "vcodec,acodec", "mkv"),
-                VideoFormat.Webm => (res + "vext:webm,aext:webm", "webm/mkv"),
-                _ => (res + "vcodec:h264,acodec:aac", "mp4"),
-            };
-            args.AddRange(new[]
-            {
-                "--format", "bv*+ba/b",
-                "--format-sort", sort,
-                "--merge-output-format", container,
-            });
-            if (request.VideoFormat != VideoFormat.Webm)
-                args.AddRange(new[] { "--remux-video", container });
-        }
-
-        if (trimmed)
-        {
-            // yt-dlp only fetches the requested section, so a 2-minute cut of a 3-hour stream is quick.
-            var start = request.TrimStart ?? TimeSpan.Zero;
-            var end = request.TrimEnd.HasValue ? request.TrimEnd.Value.TotalSeconds.ToString(CultureInfo.InvariantCulture) : "inf";
-            args.AddRange(new[] { "--download-sections", $"*{start.TotalSeconds.ToString(CultureInfo.InvariantCulture)}-{end}" });
-            if (request.Kind == MediaKind.Video)
-                args.Add("--force-keyframes-at-cuts");
-        }
-
-        args.Add("--");
-        args.Add(request.Url.Trim());
-
+        var args = BuildDownloadArgs(request);
         string? lastPath = null;
         string? title = null;
         string? counter = null;
@@ -225,7 +238,360 @@ internal static class YtDlpService
             throw new InvalidOperationException(message);
         }
 
+        if (request is { Kind: MediaKind.Audio, AudioFormat: AudioFormat.Mp3 or AudioFormat.M4a, WholePlaylist: false,
+                         CoverStream: { } coverStream, CoverSeconds: { } coverSeconds })
+        {
+            progress?.Report(new DownloadProgress(counter + "Adding the cover", null, null, title));
+            await TrySetCoverAsync(lastPath, coverStream, coverSeconds, cancellationToken);
+        }
+
         return lastPath;
+    }
+
+    /// <summary>The yt-dlp command line for one queued download.</summary>
+    internal static List<string> BuildDownloadArgs(DownloadRequest request)
+    {
+        var trimmed = request.TrimStart.HasValue || request.TrimEnd.HasValue;
+        var name = trimmed ? "%(title).140B (trim).%(ext)s" : "%(title).150B.%(ext)s";
+        var output = request.WholePlaylist ? "%(playlist_title,playlist_id).80B/%(playlist_index)03d - " + name : name;
+
+        var args = new List<string>
+        {
+            request.WholePlaylist ? "--yes-playlist" : "--no-playlist",
+            "--ignore-errors",
+            "--newline",
+            "--no-simulate",
+            "--progress",
+            "--encoding", "utf-8",
+            "--ffmpeg-location", ToolsDir,
+            "--concurrent-fragments", "4",
+            "--windows-filenames",
+            "--no-mtime",
+            "--paths", request.OutputFolder,
+            "--paths", "temp:" + TempDir,
+            "--output", output,
+            "--progress-template",
+            "download:" + ProgressTag + "%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s",
+            "--print", "before_dl:" + TitleTag + "%(playlist_index|)s|%(n_entries|)s|%(title)s",
+            "--print", "after_move:" + FileTag + "%(filepath)s",
+            "--embed-metadata",
+        };
+
+        if (request.Kind == MediaKind.Audio)
+        {
+            var codec = request.AudioFormat.ToString().ToLowerInvariant();
+            args.AddRange(new[] { "--format", "bestaudio/best", "--extract-audio", "--audio-format", codec });
+            if (request.AudioFormat != AudioFormat.Wav)
+            {
+                args.AddRange(new[] { "--audio-quality", request.Quality + "K" });
+                args.AddRange(new[] { "--embed-thumbnail", "--convert-thumbnails", "jpg" });
+            }
+        }
+        else
+        {
+            // Highest resolution up to the cap, never re-encoded. MP4 prefers H.264 + AAC so it plays
+            // everywhere; MKV takes the best streams as they are; WebM prefers VP9/AV1 + Opus and falls
+            // back to MKV when the site has no WebM streams (H.264 can't go in a WebM container).
+            var res = request.Quality > 0 ? $"res:{request.Quality}," : "";
+            var (sort, container) = request.VideoFormat switch
+            {
+                VideoFormat.Mkv => (res + "vcodec,acodec", "mkv"),
+                VideoFormat.Webm => (res + "vext:webm,aext:webm", "webm/mkv"),
+                _ => (res + "vcodec:h264,acodec:aac", "mp4"),
+            };
+            args.AddRange(new[]
+            {
+                "--format", "bv*+ba/b",
+                "--format-sort", sort,
+                "--merge-output-format", container,
+            });
+            if (request.VideoFormat != VideoFormat.Webm)
+                args.AddRange(new[] { "--remux-video", container });
+        }
+
+        // Subtitles go inside the video file. yt-dlp doesn't cut them, so a trimmed clip goes without.
+        if (request.Subtitles && request.Kind == MediaKind.Video && !trimmed)
+        {
+            args.AddRange(new[]
+            {
+                // --embed-subs fetches the subtitles itself and deletes the files afterwards;
+                // adding --write-subs would leave .vtt files next to the video.
+                "--write-auto-subs",
+                "--sub-langs", SubtitleLanguages(CultureInfo.CurrentUICulture),
+                "--embed-subs",
+            });
+        }
+
+        if (trimmed)
+        {
+            // yt-dlp only fetches the requested section, so a 2-minute cut of a 3-hour stream is quick.
+            var start = request.TrimStart ?? TimeSpan.Zero;
+            var end = request.TrimEnd.HasValue ? request.TrimEnd.Value.TotalSeconds.ToString(CultureInfo.InvariantCulture) : "inf";
+            args.AddRange(new[] { "--download-sections", $"*{start.TotalSeconds.ToString(CultureInfo.InvariantCulture)}-{end}" });
+            if (request.Kind == MediaKind.Video)
+                args.Add("--force-keyframes-at-cuts");
+        }
+
+        args.Add("--");
+        args.Add(request.Url.Trim());
+
+        return args;
+    }
+
+    /// <summary>
+    /// Finds a small video stream (360p or less) for the trim preview. Nothing is downloaded:
+    /// ffmpeg later reads just the bytes around each requested frame. Null for audio-only links.
+    /// </summary>
+    public static async Task<PreviewStream?> GetPreviewStreamAsync(string url, CancellationToken cancellationToken)
+    {
+        EnsureTools();
+        var lines = new List<string>();
+        var args = new List<string>
+        {
+            "--no-playlist", "--no-warnings", "--encoding", "utf-8",
+            "--format", "bv*[height<=360]/b[height<=360]/wv*/w",
+            "--print", "%(vcodec)s",
+            "--print", "%(url)s",
+            "--print", "%(http_headers)j",
+            "--", url.Trim(),
+        };
+
+        var exit = await RunAsync(args, lines.Add, _ => { }, cancellationToken);
+        if (exit != 0 || lines.Count < 3 || lines[0] == "none" || !LooksLikeUrl(lines[1]))
+            return null;
+
+        var headers = new Dictionary<string, string>();
+        try
+        {
+            using var doc = JsonDocument.Parse(lines[2]);
+            foreach (var header in doc.RootElement.EnumerateObject())
+                if (header.Value.ValueKind == JsonValueKind.String)
+                    headers[header.Name] = header.Value.GetString()!;
+        }
+        catch (JsonException)
+        {
+            // No headers: most sites work without them.
+        }
+
+        return new PreviewStream(lines[1], headers);
+    }
+
+    /// <summary>
+    /// Picks a stream to read frames from in the info Mura already has, so frames need no extra
+    /// yt-dlp run: a direct file is preferred (ffmpeg seeks in it by byte range), the largest
+    /// one up to maxHeight (360p for previews, sharper for covers), or else the smallest available.
+    /// </summary>
+    internal static PreviewStream? PickPreviewStream(JsonElement info, int maxHeight = 360)
+    {
+        if (!info.TryGetProperty("formats", out var formats) || formats.ValueKind != JsonValueKind.Array)
+            return null;
+
+        var best = formats.EnumerateArray()
+            .Select(f => (Format: f, Url: GetString(f, "url"), Height: GetInt(f, "height") ?? 0,
+                          Vcodec: GetString(f, "vcodec"), Protocol: GetString(f, "protocol") ?? ""))
+            .Where(f => f.Url != null && f.Height > 0 && f.Vcodec != "none" &&
+                        (f.Protocol.StartsWith("http", StringComparison.Ordinal) || f.Protocol.StartsWith("m3u8", StringComparison.Ordinal)))
+            .OrderBy(f => f.Protocol.StartsWith("http", StringComparison.Ordinal) ? 0 : 1)
+            .ThenBy(f => f.Height <= maxHeight ? 0 : 1)
+            .ThenBy(f => f.Height <= maxHeight ? -f.Height : f.Height)
+            .Select(f => ((JsonElement, string, int)?)(f.Format, f.Url!, f.Height))
+            .FirstOrDefault();
+        if (best == null)
+            return null;
+        var (format, url, _) = best.Value;
+
+        var headers = new Dictionary<string, string>();
+        if (format.TryGetProperty("http_headers", out var h) && h.ValueKind == JsonValueKind.Object)
+            foreach (var header in h.EnumerateObject())
+                if (header.Value.ValueKind == JsonValueKind.String)
+                    headers[header.Name] = header.Value.GetString()!;
+        return new PreviewStream(url, headers);
+    }
+
+    /// <summary>
+    /// The ffmpeg command line that writes one JPEG frame to stdout, at most <paramref name="height"/>
+    /// pixels high (quality: 2 = best, 31 = worst).
+    /// </summary>
+    internal static List<string> BuildFrameArgs(PreviewStream stream, double seconds, int height = 180, int quality = 4)
+    {
+        var args = new List<string> { "-hide_banner", "-loglevel", "error", "-nostdin" };
+        if (stream.Headers.Count > 0)
+            args.AddRange(new[] { "-headers", string.Concat(stream.Headers.Select(h => $"{h.Key}: {h.Value}\r\n")) });
+        args.AddRange(new[]
+        {
+            // -ss before -i: ffmpeg jumps there by byte range instead of reading the whole stream.
+            "-ss", Math.Max(seconds, 0).ToString("0.###", CultureInfo.InvariantCulture),
+            "-i", stream.Url,
+            "-frames:v", "1",
+            "-vf", $"scale=-2:'min({height},ih)'",
+            "-q:v", quality.ToString(CultureInfo.InvariantCulture),
+            "-c:v", "mjpeg",
+            "-f", "image2pipe",
+            "pipe:1",
+        });
+        return args;
+    }
+
+    /// <summary>Grabs one frame as JPEG bytes, or null if the stream gives none.</summary>
+    public static async Task<byte[]?> GrabFrameAsync(
+        PreviewStream stream, double seconds, CancellationToken cancellationToken, int height = 180, int quality = 4)
+    {
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = FfmpegPath,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        foreach (var argument in BuildFrameArgs(stream, seconds, height, quality))
+            startInfo.ArgumentList.Add(argument);
+
+        using var process = Process.Start(startInfo)!;
+        _ = process.StandardError.ReadToEndAsync(CancellationToken.None);
+        using var image = new MemoryStream();
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(20));
+            await process.StandardOutput.BaseStream.CopyToAsync(image, timeout.Token);
+            await process.WaitForExitAsync(timeout.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            try { process.Kill(entireProcessTree: true); } catch { /* already gone */ }
+            cancellationToken.ThrowIfCancellationRequested();
+            return null;
+        }
+
+        return image.Length > 0 ? image.ToArray() : null;
+    }
+
+    /// <summary>
+    /// Replaces the cover yt-dlp embedded (the video thumbnail) with the chosen frame, up to 720p.
+    /// If anything fails the file simply keeps the thumbnail.
+    /// </summary>
+    private static async Task TrySetCoverAsync(string audioPath, PreviewStream stream, double seconds, CancellationToken cancellationToken)
+    {
+        Directory.CreateDirectory(TempDir);
+        var id = Guid.NewGuid().ToString("N");
+        var cover = Path.Combine(TempDir, id + ".jpg");
+        var output = Path.Combine(TempDir, id + Path.GetExtension(audioPath));
+        try
+        {
+            var image = await GrabFrameAsync(stream, seconds, cancellationToken, height: 720, quality: 2);
+            if (image == null)
+                return;
+            await File.WriteAllBytesAsync(cover, image, cancellationToken);
+            if (await RunFfmpegAsync(BuildCoverArgs(audioPath, cover, output), cancellationToken) == 0 && File.Exists(output))
+                File.Move(output, audioPath, overwrite: true);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            // Keeps the thumbnail as its cover.
+        }
+        finally
+        {
+            try { File.Delete(cover); } catch { /* cleaned with the temp folder */ }
+            try { File.Delete(output); } catch { /* cleaned with the temp folder */ }
+        }
+    }
+
+    /// <summary>The ffmpeg command line that copies the audio as-is with a new cover picture.</summary>
+    internal static List<string> BuildCoverArgs(string audioPath, string coverPath, string outputPath)
+    {
+        var args = new List<string>
+        {
+            "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-i", audioPath,
+            "-i", coverPath,
+            // Only the audio of the original: its old cover is dropped. Tags are kept.
+            "-map", "0:a", "-map", "1:v",
+            "-c", "copy",
+            "-map_metadata", "0",
+        };
+        if (audioPath.EndsWith(".mp3", StringComparison.OrdinalIgnoreCase))
+            args.AddRange(new[] { "-id3v2_version", "3", "-metadata:s:v", "title=Album cover", "-metadata:s:v", "comment=Cover (front)" });
+        args.AddRange(new[] { "-disposition:v:0", "attached_pic", outputPath });
+        return args;
+    }
+
+    private static async Task<int> RunFfmpegAsync(IEnumerable<string> arguments, CancellationToken cancellationToken)
+    {
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = FfmpegPath,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        foreach (var argument in arguments)
+            startInfo.ArgumentList.Add(argument);
+
+        using var process = Process.Start(startInfo)!;
+        _ = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
+        _ = process.StandardError.ReadToEndAsync(CancellationToken.None);
+        try
+        {
+            await process.WaitForExitAsync(cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            try { process.Kill(entireProcessTree: true); } catch { /* already gone */ }
+            throw;
+        }
+        return process.ExitCode;
+    }
+
+    /// <summary>
+    /// Turns yt-dlp's error text into a sentence people understand. Unknown errors keep their
+    /// own first line, without yt-dlp's "[site] id:" prefix.
+    /// </summary>
+    public static string FriendlyError(string? raw)
+    {
+        var text = (raw ?? "").Replace("ERROR:", "").Trim();
+        bool Has(params string[] parts) => parts.Any(p => text.Contains(p, StringComparison.OrdinalIgnoreCase));
+
+        if (Has("Private video", "This video is private"))
+            return "This video is private.";
+        if (Has("confirm your age", "age-restricted", "age restricted", "inappropriate for some users"))
+            return "This video is age-restricted: it needs a signed-in account.";
+        if (Has("not a bot"))
+            return "YouTube wants to check you are not a bot. Try again in a while.";
+        if (Has("members-only", "members only", "Join this channel"))
+            return "This video is only for channel members.";
+        if (Has("Premieres in", "live event will begin", "This live event", "is upcoming"))
+            return "This premiere or live stream has not started yet.";
+        if (Has("Video unavailable", "This video is unavailable", "has been removed", "no longer available", "copyright claim"))
+            return "This video is unavailable or was removed.";
+        if (Has("Unsupported URL"))
+            return "This site or link is not supported.";
+        if (Has("login required", "log in", "sign in", "--cookies"))
+            return "This content needs a signed-in account.";
+        if (Has("HTTP Error 429", "Too Many Requests", "rate-limit"))
+            return "The site is limiting downloads right now. Try again in a while.";
+        if (Has("HTTP Error 404"))
+            return "Nothing was found at this link (error 404).";
+        if (Has("HTTP Error 403"))
+            return "The site refused the download (error 403). Try again in a while.";
+        if (Has("Requested format is not available"))
+            return "That format or quality is not available for this video.";
+        if (Has("getaddrinfo", "Failed to resolve", "Name or service not known", "timed out", "Connection refused",
+                "Network is unreachable", "No route to host", "Remote end closed connection", "Connection reset"))
+            return "Could not connect. Check your internet connection.";
+        if (Has("No space left on device", "not enough space on the disk"))
+            return "The disk is full.";
+        if (Has("Permission denied", "Access is denied"))
+            return "Mura could not write to the download folder.";
+
+        var line = text.Split('\n', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim() ?? "";
+        line = System.Text.RegularExpressions.Regex.Replace(line, @"^\[[^\]]+\]\s*[^:\s]+:\s*", "");
+        return line.Length > 0 ? line : "The download failed.";
     }
 
     /// <summary>
@@ -301,7 +667,7 @@ internal static class YtDlpService
         return thumbs.EnumerateArray().Select(t => GetString(t, "url")).LastOrDefault(u => u != null);
     }
 
-    private static (double? percent, string? detail) ParseProgress(string payload)
+    internal static (double? percent, string? detail) ParseProgress(string payload)
     {
         var parts = payload.Split('|');
         if (parts.Length < 5)
@@ -328,7 +694,7 @@ internal static class YtDlpService
     private static double? ParseDouble(string s) =>
         double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var v) ? v : null;
 
-    private static string FormatBytes(double bytes)
+    internal static string FormatBytes(double bytes)
     {
         string[] units = { "B", "KB", "MB", "GB" };
         var i = 0;
@@ -365,6 +731,7 @@ internal static class YtDlpService
         };
         startInfo.Environment["PYTHONIOENCODING"] = "utf-8";
         startInfo.Environment["PYTHONUTF8"] = "1";
+        startInfo.Environment["PATH"] = CurrentPath();
 
         foreach (var argument in arguments)
             startInfo.ArgumentList.Add(argument);

@@ -39,7 +39,10 @@ internal sealed record DownloadRequest(
     bool WholePlaylist,
     TimeSpan? TrimStart,
     TimeSpan? TrimEnd,
-    string OutputFolder);
+    string OutputFolder,
+    bool Subtitles = false,
+    PreviewStream? CoverStream = null,
+    double? CoverSeconds = null);
 
 internal sealed record MediaInfo(
     string Title,
@@ -48,7 +51,12 @@ internal sealed record MediaInfo(
     string? ThumbnailUrl,
     bool IsPlaylist,
     int? PlaylistCount,
-    string? PlaylistTitle);
+    string? PlaylistTitle,
+    PreviewStream? Stream = null,
+    PreviewStream? CoverStream = null);
+
+/// <summary>A low-resolution stream of a video, used to grab single frames for the trim preview.</summary>
+internal sealed record PreviewStream(string Url, IReadOnlyDictionary<string, string> Headers);
 
 internal sealed record DownloadProgress(string Stage, double? Percent, string? Detail, string? Title);
 
@@ -70,6 +78,7 @@ internal sealed class QueueItem : INotifyPropertyChanged
     private bool isIndeterminate;
     private QueueState state = QueueState.Pending;
     private string? filePath;
+    private string? error;
 
     public QueueItem(DownloadRequest request, string title)
     {
@@ -78,7 +87,7 @@ internal sealed class QueueItem : INotifyPropertyChanged
     }
 
     public DownloadRequest Request { get; }
-    public CancellationTokenSource Cancellation { get; } = new();
+    public CancellationTokenSource Cancellation { get; private set; } = new();
 
     public string? TrimLabel => Request.TrimStart.HasValue || Request.TrimEnd.HasValue
         ? $"  ✂ {YtDlpService.FormatDuration(Request.TrimStart ?? TimeSpan.Zero)}–{(Request.TrimEnd is { } end ? YtDlpService.FormatDuration(end) : "end")}"
@@ -89,6 +98,8 @@ internal sealed class QueueItem : INotifyPropertyChanged
     public string? Detail { get => detail; set => Set(ref detail, value); }
     public double Percent { get => percent; set => Set(ref percent, value); }
     public bool IsIndeterminate { get => isIndeterminate; set => Set(ref isIndeterminate, value); }
+    /// <summary>The raw yt-dlp error, shown as a tooltip under the readable one.</summary>
+    public string? Error { get => error; set => Set(ref error, value); }
     public string? FilePath { get => filePath; set { Set(ref filePath, value); OnChanged(nameof(CanShowFile)); } }
 
     public QueueState State
@@ -100,12 +111,28 @@ internal sealed class QueueItem : INotifyPropertyChanged
             OnChanged(nameof(IsActive));
             OnChanged(nameof(IsFinished));
             OnChanged(nameof(CanShowFile));
+            OnChanged(nameof(CanRetry));
         }
+    }
+
+    /// <summary>Puts a failed or canceled download back in the queue, as it was when first added.</summary>
+    public void Retry()
+    {
+        Cancellation.Dispose();
+        Cancellation = new CancellationTokenSource();
+        FilePath = null;
+        Percent = 0;
+        IsIndeterminate = false;
+        Status = "Queued";
+        Detail = null;
+        Error = null;
+        State = QueueState.Pending;
     }
 
     public bool IsActive => state is QueueState.Pending or QueueState.Running;
     public bool IsFinished => !IsActive;
     public bool CanShowFile => state == QueueState.Done && filePath != null;
+    public bool CanRetry => state is QueueState.Failed or QueueState.Canceled;
 
     public event PropertyChangedEventHandler? PropertyChanged;
 

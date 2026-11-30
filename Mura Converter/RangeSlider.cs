@@ -7,7 +7,11 @@ using System.Windows.Shapes;
 
 namespace Mura_Converter;
 
-/// <summary>Slider with two draggable handles that select a [Start, End] range inside [0, Maximum].</summary>
+/// <summary>
+/// Slider with two draggable handles that select a [Start, End] range inside [0, Maximum].
+/// With <see cref="SingleHandle"/> it picks one point instead (End). While a handle moves, a bubble
+/// shows its time and, when the owner supplies one through <see cref="ShowFrame"/>, the video frame there.
+/// </summary>
 internal sealed class RangeSlider : Canvas
 {
     private const double ThumbSize = 14;
@@ -16,14 +20,35 @@ internal sealed class RangeSlider : Canvas
     private readonly Rectangle selection = new() { Height = 4, RadiusX = 2, RadiusY = 2 };
     private readonly Ellipse startThumb = CreateThumb();
     private readonly Ellipse endThumb = CreateThumb();
-    private readonly TextBlock bubbleText = new() { FontSize = 12, Foreground = Brushes.White };
+    private readonly TextBlock bubbleText = new() { FontSize = 12, HorizontalAlignment = HorizontalAlignment.Center };
+    private readonly Image bubbleImage = new() { Width = 160, Height = 90, Stretch = Stretch.Uniform, Visibility = Visibility.Collapsed };
+    private readonly Border bubbleBorder;
     private readonly Popup bubble;
     private Ellipse? dragging;
     private Ellipse active;
+    private bool singleHandle;
 
     public double Maximum { get; private set; } = 1;
     public double Start { get; private set; }
     public double End { get; private set; } = 1;
+
+    /// <summary>The value of the handle being moved (or last moved).</summary>
+    public double ActiveValue => active == startThumb ? Start : End;
+
+    /// <summary>One handle (its value is End) instead of a range.</summary>
+    public bool SingleHandle
+    {
+        get => singleHandle;
+        set
+        {
+            singleHandle = value;
+            var range = value ? Visibility.Collapsed : Visibility.Visible;
+            startThumb.Visibility = range;
+            selection.Visibility = range;
+            active = value ? endThumb : startThumb;
+            Layout();
+        }
+    }
 
     /// <summary>Raised while the user drags a handle.</summary>
     public event EventHandler? RangeChanged;
@@ -40,30 +65,40 @@ internal sealed class RangeSlider : Canvas
         active = startThumb;
         Focusable = true;
         FocusVisualStyle = null;
+        var bubbleContent = new StackPanel();
+        bubbleContent.Children.Add(bubbleImage);
+        bubbleContent.Children.Add(bubbleText);
+        bubbleBorder = new Border
+        {
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(4),
+            Padding = new Thickness(6, 2, 6, 2),
+            Child = bubbleContent,
+        };
+        // Theme colors (see Theme.cs) follow light/dark live.
+        track.SetResourceReference(Shape.FillProperty, "InputBorderBrush");
+        selection.SetResourceReference(Shape.FillProperty, "AccentBrush");
+        foreach (var thumb in new[] { startThumb, endThumb })
+        {
+            thumb.SetResourceReference(Shape.FillProperty, "SliderThumbBrush");
+            thumb.SetResourceReference(Shape.StrokeProperty, "AccentBrush");
+        }
+
         bubble = new Popup
         {
             AllowsTransparency = true,
-            Placement = PlacementMode.Top,
-            VerticalOffset = -4,
-            IsHitTestVisible = false,
-            Child = new Border
+            // Centered above the handle, whatever the bubble's width.
+            Placement = PlacementMode.Custom,
+            CustomPopupPlacementCallback = (popup, target, _) => new[]
             {
-                Background = new SolidColorBrush(Color.FromRgb(0x2D, 0x2D, 0x2D)),
-                BorderBrush = new SolidColorBrush(Color.FromRgb(0x3E, 0x3E, 0x3E)),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(4),
-                Padding = new Thickness(6, 2, 6, 2),
-                Child = bubbleText,
+                new CustomPopupPlacement(new Point((target.Width - popup.Width) / 2, -popup.Height - 4), PopupPrimaryAxis.Horizontal),
             },
+            IsHitTestVisible = false,
+            Child = bubbleBorder,
         };
         GotKeyboardFocus += (_, _) => UpdateActiveLook();
         LostKeyboardFocus += (_, _) => { UpdateActiveLook(); bubble.IsOpen = false; };
         MouseLeave += (_, _) => { if (dragging == null && !IsKeyboardFocused) bubble.IsOpen = false; };
-        Loaded += (_, _) =>
-        {
-            track.Fill = (Brush)FindResource("InputBorderBrush");
-            selection.Fill = (Brush)FindResource("AccentBrush");
-        };
         SizeChanged += (_, _) => Layout();
         IsEnabledChanged += (_, _) => Opacity = IsEnabled ? 1 : 0.4;
     }
@@ -72,22 +107,32 @@ internal sealed class RangeSlider : Canvas
     {
         Width = ThumbSize,
         Height = ThumbSize,
-        Fill = new SolidColorBrush(Color.FromRgb(0xF2, 0xF2, 0xF2)),
-        Stroke = new SolidColorBrush(Color.FromRgb(0xE5, 0x48, 0x4D)),
         StrokeThickness = 2,
     };
 
     public void SetMaximum(double maximum)
     {
         Maximum = Math.Max(maximum, 1);
+        // A new link: the last one's frame no longer applies.
+        bubbleImage.Source = null;
+        bubbleImage.Visibility = Visibility.Collapsed;
         SetRange(0, Maximum);
     }
 
     public void SetRange(double start, double end)
     {
         End = Math.Clamp(end, 0, Maximum);
-        Start = Math.Clamp(start, 0, End);
+        Start = singleHandle ? 0 : Math.Clamp(start, 0, End);
         Layout();
+    }
+
+    /// <summary>Shows a frame above the time in the bubble. Null keeps the last one until a new one comes.</summary>
+    public void ShowFrame(ImageSource? frame)
+    {
+        if (frame == null)
+            return;
+        bubbleImage.Source = frame;
+        bubbleImage.Visibility = Visibility.Visible;
     }
 
     private double Usable => Math.Max(ActualWidth - ThumbSize, 1);
@@ -119,7 +164,7 @@ internal sealed class RangeSlider : Canvas
         // Grab whichever handle is closer; on a tie prefer the one that can actually move that way.
         var toStart = Math.Abs(value - Start);
         var toEnd = Math.Abs(value - End);
-        dragging = toStart < toEnd || toStart == toEnd && value < Start ? startThumb : endThumb;
+        dragging = !singleHandle && (toStart < toEnd || toStart == toEnd && value < Start) ? startThumb : endThumb;
         active = dragging;
         Focus();
         UpdateActiveLook();
@@ -162,8 +207,8 @@ internal sealed class RangeSlider : Canvas
         {
             case Key.Left: Nudge(-step); break;
             case Key.Right: Nudge(step); break;
-            case Key.Home: active = startThumb; UpdateActiveLook(); ShowBubble(); break;
-            case Key.End: active = endThumb; UpdateActiveLook(); ShowBubble(); break;
+            case Key.Home when !singleHandle: active = startThumb; UpdateActiveLook(); ShowBubble(); break;
+            case Key.End when !singleHandle: active = endThumb; UpdateActiveLook(); ShowBubble(); break;
             default: return;
         }
         e.Handled = true;
@@ -172,15 +217,18 @@ internal sealed class RangeSlider : Canvas
     private void Nudge(double delta)
     {
         dragging = active;
-        Move((active == startThumb ? Start : End) + delta);
+        Move(ActiveValue + delta);
         dragging = null;
     }
 
     private void ShowBubble()
     {
-        var value = active == startThumb ? Start : End;
-        bubbleText.Text = YtDlpService.FormatDuration(TimeSpan.FromSeconds(value));
+        bubbleText.Text = YtDlpService.FormatDuration(TimeSpan.FromSeconds(ActiveValue));
         bubble.PlacementTarget = active;
+        // The popup is outside the window's tree, so it takes the current theme colors when it opens.
+        bubbleBorder.Background = (Brush)FindResource("PrimaryBrush");
+        bubbleBorder.BorderBrush = (Brush)FindResource("SecondaryBorderBrush");
+        bubbleText.Foreground = (Brush)FindResource("TextPrimaryBrush");
         // Reopening makes the popup follow the handle's new position.
         bubble.IsOpen = false;
         bubble.IsOpen = true;

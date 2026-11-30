@@ -26,13 +26,13 @@ obj/
 *.sln.docstates
 
 ########################################
-# Rider config (por si usas JetBrains)
+# Rider config (JetBrains)
 ########################################
 .idea/
 *.sln.iml
 
 ########################################
-# Logs y archivos temporales
+# Logs and temporary files
 ########################################
 *.log
 *.tmp
@@ -53,12 +53,6 @@ packages/
 # Paket dependency manager
 .paket/
 paket-files/
-
-########################################
-# FFmpeg - permitido
-########################################
-# No ignores the /ffmpeg folder — lo necesitas
-!ffmpeg/
 
 # Bundled tools (fetched by build.ps1) and build output
 Mura Converter/tools/

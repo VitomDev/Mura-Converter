@@ -9,8 +9,8 @@
         WindowStartupLocation="CenterScreen"
         ResizeMode="CanMinimize"
         WindowStyle="None"
-        Background="#111111"
-        FontFamily="Bahnschrift"
+        Background="{DynamicResource SurfaceBrush}"
+        FontFamily="Segoe UI Variable Text, Segoe UI"
         SnapsToDevicePixels="True"
         UseLayoutRounding="True"
         AllowDrop="True"
@@ -21,33 +21,21 @@
         Drop="Window_Drop">
     <Window.Resources>
         <BooleanToVisibilityConverter x:Key="BoolToVis"/>
-        <SolidColorBrush x:Key="SurfaceBrush" Color="#111111"/>
-        <SolidColorBrush x:Key="SurfaceBorderBrush" Color="#2A2A2A"/>
-        <SolidColorBrush x:Key="InputBrush" Color="#171717"/>
-        <SolidColorBrush x:Key="InputBorderBrush" Color="#3A3A3A"/>
-        <SolidColorBrush x:Key="PrimaryBrush" Color="#2D2D2D"/>
-        <SolidColorBrush x:Key="PrimaryHoverBrush" Color="#3A3A3A"/>
-        <SolidColorBrush x:Key="SecondaryBrush" Color="#1F1F1F"/>
-        <SolidColorBrush x:Key="SecondaryHoverBrush" Color="#2A2A2A"/>
-        <SolidColorBrush x:Key="SecondaryBorderBrush" Color="#3E3E3E"/>
-        <SolidColorBrush x:Key="StatusBrush" Color="#191919"/>
-        <SolidColorBrush x:Key="TextPrimaryBrush" Color="#F2F2F2"/>
-        <SolidColorBrush x:Key="TextSecondaryBrush" Color="#B8B8B8"/>
 
         <Style TargetType="TextBox">
             <Setter Property="Height" Value="38"/>
             <Setter Property="Padding" Value="11,0"/>
             <Setter Property="FontSize" Value="14"/>
-            <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
-            <Setter Property="CaretBrush" Value="{StaticResource TextPrimaryBrush}"/>
-            <Setter Property="Background" Value="{StaticResource InputBrush}"/>
-            <Setter Property="BorderBrush" Value="{StaticResource InputBorderBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+            <Setter Property="CaretBrush" Value="{DynamicResource TextPrimaryBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource InputBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource InputBorderBrush}"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="VerticalContentAlignment" Value="Center"/>
         </Style>
 
         <Style x:Key="DarkComboBoxItemStyle" TargetType="ComboBoxItem">
-            <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
             <Setter Property="Background" Value="Transparent"/>
             <Setter Property="Padding" Value="10,6"/>
             <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
@@ -62,10 +50,10 @@
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsHighlighted" Value="True">
-                                <Setter TargetName="ItemRoot" Property="Background" Value="#2A2A2A"/>
+                                <Setter TargetName="ItemRoot" Property="Background" Value="{DynamicResource HoverBrush}"/>
                             </Trigger>
                             <Trigger Property="IsSelected" Value="True">
-                                <Setter TargetName="ItemRoot" Property="Background" Value="#353535"/>
+                                <Setter TargetName="ItemRoot" Property="Background" Value="{DynamicResource SelectedBrush}"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -76,9 +64,9 @@
         <Style TargetType="ComboBox">
             <Setter Property="Height" Value="36"/>
             <Setter Property="FontSize" Value="13"/>
-            <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
-            <Setter Property="Background" Value="{StaticResource InputBrush}"/>
-            <Setter Property="BorderBrush" Value="{StaticResource InputBorderBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource InputBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource InputBorderBrush}"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="Padding" Value="10,0,8,0"/>
             <Setter Property="ItemContainerStyle" Value="{StaticResource DarkComboBoxItemStyle}"/>
@@ -130,8 +118,8 @@
                                    PopupAnimation="Fade">
                                 <Border Margin="0,4,0,0"
                                         MinWidth="{TemplateBinding ActualWidth}"
-                                        Background="{StaticResource InputBrush}"
-                                        BorderBrush="{StaticResource InputBorderBrush}"
+                                        Background="{DynamicResource InputBrush}"
+                                        BorderBrush="{DynamicResource InputBorderBrush}"
                                         BorderThickness="1"
                                         CornerRadius="7">
                                     <ScrollViewer CanContentScroll="True"
@@ -143,10 +131,10 @@
                         </Grid>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="ComboRoot" Property="BorderBrush" Value="#4A4A4A"/>
+                                <Setter TargetName="ComboRoot" Property="BorderBrush" Value="{DynamicResource InputHoverBorderBrush}"/>
                             </Trigger>
                             <Trigger Property="IsKeyboardFocusWithin" Value="True">
-                                <Setter TargetName="ComboRoot" Property="BorderBrush" Value="#5A5A5A"/>
+                                <Setter TargetName="ComboRoot" Property="BorderBrush" Value="{DynamicResource InputFocusBorderBrush}"/>
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
                                 <Setter TargetName="ComboRoot" Property="Opacity" Value="0.45"/>
@@ -159,8 +147,8 @@
 
         <Style x:Key="PrimaryButtonStyle" TargetType="Button">
             <Setter Property="Height" Value="36"/>
-            <Setter Property="Background" Value="{StaticResource PrimaryBrush}"/>
-            <Setter Property="Foreground" Value="White"/>
+            <Setter Property="Background" Value="{DynamicResource PrimaryBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
             <Setter Property="BorderThickness" Value="0"/>
             <Setter Property="FontSize" Value="13"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
@@ -173,7 +161,7 @@
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="ButtonRoot" Property="Background" Value="{StaticResource PrimaryHoverBrush}"/>
+                                <Setter TargetName="ButtonRoot" Property="Background" Value="{DynamicResource PrimaryHoverBrush}"/>
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
                                 <Setter TargetName="ButtonRoot" Property="Opacity" Value="0.45"/>
@@ -186,9 +174,9 @@
 
         <Style x:Key="SecondaryButtonStyle" TargetType="Button">
             <Setter Property="Height" Value="32"/>
-            <Setter Property="Background" Value="{StaticResource SecondaryBrush}"/>
-            <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
-            <Setter Property="BorderBrush" Value="{StaticResource SecondaryBorderBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource SecondaryBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource SecondaryBorderBrush}"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="FontSize" Value="12"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
@@ -205,7 +193,7 @@
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="ButtonRoot" Property="Background" Value="{StaticResource SecondaryHoverBrush}"/>
+                                <Setter TargetName="ButtonRoot" Property="Background" Value="{DynamicResource SecondaryHoverBrush}"/>
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
                                 <Setter TargetName="ButtonRoot" Property="Opacity" Value="0.45"/>
@@ -219,11 +207,12 @@
         <Style x:Key="WindowButtonStyle" TargetType="Button">
             <Setter Property="Width" Value="34"/>
             <Setter Property="Height" Value="28"/>
-            <Setter Property="Foreground" Value="{StaticResource TextSecondaryBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}"/>
             <Setter Property="Background" Value="Transparent"/>
             <Setter Property="BorderBrush" Value="Transparent"/>
             <Setter Property="BorderThickness" Value="0"/>
-            <Setter Property="FontSize" Value="14"/>
+            <Setter Property="FontSize" Value="10"/>
+            <Setter Property="FontFamily" Value="Segoe Fluent Icons, Segoe MDL2 Assets"/>
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="Template">
                 <Setter.Value>
@@ -233,8 +222,8 @@
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="ButtonRoot" Property="Background" Value="#2A2A2A"/>
-                                <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
+                                <Setter TargetName="ButtonRoot" Property="Background" Value="{DynamicResource HoverBrush}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -245,17 +234,15 @@
         <Style x:Key="CloseWindowButtonStyle" TargetType="Button" BasedOn="{StaticResource WindowButtonStyle}">
             <Style.Triggers>
                 <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#6B2B2B"/>
+                    <Setter Property="Background" Value="{DynamicResource CloseHoverBrush}"/>
                     <Setter Property="Foreground" Value="White"/>
                 </Trigger>
             </Style.Triggers>
         </Style>
 
-        <SolidColorBrush x:Key="AccentBrush" Color="#E5484D"/>
-        <SolidColorBrush x:Key="AccentHoverBrush" Color="#F2555A"/>
 
         <Style x:Key="SegmentStyle" TargetType="RadioButton">
-            <Setter Property="Foreground" Value="{StaticResource TextSecondaryBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}"/>
             <Setter Property="FontSize" Value="13"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
             <Setter Property="Cursor" Value="Hand"/>
@@ -268,11 +255,11 @@
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="SegRoot" Property="Background" Value="#222222"/>
+                                <Setter TargetName="SegRoot" Property="Background" Value="{DynamicResource SegmentHoverBrush}"/>
                             </Trigger>
                             <Trigger Property="IsChecked" Value="True">
-                                <Setter TargetName="SegRoot" Property="Background" Value="#333333"/>
-                                <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
+                                <Setter TargetName="SegRoot" Property="Background" Value="{DynamicResource SegmentCheckedBrush}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
                                 <Setter TargetName="SegRoot" Property="Opacity" Value="0.45"/>
@@ -287,9 +274,9 @@
             <Setter Property="Height" Value="40"/>
             <Setter Property="FontSize" Value="14"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="Foreground" Value="White"/>
+            <Setter Property="Foreground" Value="{DynamicResource OnAccentBrush}"/>
             <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Background" Value="{StaticResource AccentBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource AccentBrush}"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
@@ -298,7 +285,7 @@
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="ButtonRoot" Property="Background" Value="{StaticResource AccentHoverBrush}"/>
+                                <Setter TargetName="ButtonRoot" Property="Background" Value="{DynamicResource AccentHoverBrush}"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -307,7 +294,7 @@
         </Style>
 
         <Style x:Key="LinkButtonStyle" TargetType="Button">
-            <Setter Property="Foreground" Value="{StaticResource TextSecondaryBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}"/>
             <Setter Property="FontSize" Value="12"/>
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="Template">
@@ -319,7 +306,7 @@
             </Setter>
             <Style.Triggers>
                 <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
+                    <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
                 </Trigger>
                 <Trigger Property="IsEnabled" Value="False">
                     <Setter Property="Opacity" Value="0.45"/>
@@ -329,13 +316,13 @@
 
         <Style TargetType="ProgressBar">
             <Setter Property="Height" Value="6"/>
-            <Setter Property="Foreground" Value="{StaticResource AccentBrush}"/>
-            <Setter Property="Background" Value="#242424"/>
+            <Setter Property="Foreground" Value="{DynamicResource AccentBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource TrackBrush}"/>
             <Setter Property="BorderThickness" Value="0"/>
         </Style>
 
         <Style x:Key="DarkCheckBox" TargetType="CheckBox">
-            <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
             <Setter Property="FontSize" Value="13"/>
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="Template">
@@ -343,26 +330,36 @@
                     <ControlTemplate TargetType="CheckBox">
                         <StackPanel Orientation="Horizontal" Background="Transparent">
                             <Border x:Name="Box" Width="16" Height="16" CornerRadius="4"
-                                    Background="{StaticResource InputBrush}"
-                                    BorderBrush="{StaticResource InputBorderBrush}" BorderThickness="1">
-                                <Path x:Name="Mark" Data="M 3 8 L 6.5 11.5 L 13 4.5" Stroke="White" StrokeThickness="2"
+                                    Background="{DynamicResource InputBrush}"
+                                    BorderBrush="{DynamicResource InputBorderBrush}" BorderThickness="1">
+                                <Path x:Name="Mark" Data="M 3 8 L 6.5 11.5 L 13 4.5" Stroke="{DynamicResource OnAccentBrush}" StrokeThickness="2"
                                       Visibility="Collapsed" Margin="-1"/>
                             </Border>
                             <ContentPresenter Margin="8,0,0,0" VerticalAlignment="Center"/>
                         </StackPanel>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsChecked" Value="True">
-                                <Setter TargetName="Box" Property="Background" Value="{StaticResource AccentBrush}"/>
-                                <Setter TargetName="Box" Property="BorderBrush" Value="{StaticResource AccentBrush}"/>
+                                <Setter TargetName="Box" Property="Background" Value="{DynamicResource AccentBrush}"/>
+                                <Setter TargetName="Box" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
                                 <Setter TargetName="Mark" Property="Visibility" Value="Visible"/>
                             </Trigger>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Box" Property="BorderBrush" Value="#5A5A5A"/>
+                                <Setter TargetName="Box" Property="BorderBrush" Value="{DynamicResource InputFocusBorderBrush}"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
+        </Style>
+
+        <Style TargetType="Hyperlink">
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Foreground" Value="{DynamicResource AccentBrush}"/>
+                </Trigger>
+            </Style.Triggers>
         </Style>
 
         <Style x:Key="IconButtonStyle" TargetType="Button" BasedOn="{StaticResource WindowButtonStyle}">
@@ -372,14 +369,14 @@
         </Style>
     </Window.Resources>
 
-    <Border Background="{StaticResource SurfaceBrush}"
-            BorderBrush="{StaticResource SurfaceBorderBrush}"
+    <Border Background="{DynamicResource SurfaceBrush}"
+            BorderBrush="{DynamicResource SurfaceBorderBrush}"
             BorderThickness="1">
         <DockPanel>
             <Border DockPanel.Dock="Top"
                     Height="34"
-                    Background="{StaticResource SurfaceBrush}"
-                    BorderBrush="{StaticResource SurfaceBorderBrush}"
+                    Background="{DynamicResource SurfaceBrush}"
+                    BorderBrush="{DynamicResource SurfaceBorderBrush}"
                     BorderThickness="0,0,0,1"
                     MouseLeftButtonDown="TitleBar_MouseLeftButtonDown">
                 <Grid>
@@ -388,12 +385,12 @@
                         <TextBlock Text="Mura Converter"
                                    FontSize="13"
                                    FontWeight="SemiBold"
-                                   Foreground="{StaticResource TextSecondaryBrush}"/>
+                                   Foreground="{DynamicResource TextSecondaryBrush}"/>
                     </StackPanel>
 
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                        <Button Content="—" Style="{StaticResource WindowButtonStyle}" Click="MinimizeWindow_Click"/>
-                        <Button Content="✕" Style="{StaticResource CloseWindowButtonStyle}" Click="CloseWindow_Click"/>
+                        <Button Content="&#xE921;" Style="{StaticResource WindowButtonStyle}" Click="MinimizeWindow_Click"/>
+                        <Button Content="&#xE8BB;" Style="{StaticResource CloseWindowButtonStyle}" Click="CloseWindow_Click"/>
                     </StackPanel>
                 </Grid>
             </Border>
@@ -422,8 +419,8 @@
                         Visibility="Collapsed"
                         Margin="0,10,0,0"
                         CornerRadius="7"
-                        Background="{StaticResource StatusBrush}"
-                        BorderBrush="{StaticResource SurfaceBorderBrush}"
+                        Background="{DynamicResource StatusBrush}"
+                        BorderBrush="{DynamicResource SurfaceBorderBrush}"
                         BorderThickness="1"
                         Padding="8">
                     <Grid>
@@ -431,15 +428,22 @@
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
-                        <Border Width="96" Height="54" CornerRadius="5" Background="#222222" ClipToBounds="True" VerticalAlignment="Top">
+                        <Border Width="96" Height="54" CornerRadius="5" Background="{DynamicResource ThumbnailBrush}" ClipToBounds="True" VerticalAlignment="Top">
                             <Image x:Name="PreviewImage" Stretch="UniformToFill"/>
                         </Border>
                         <StackPanel Grid.Column="1" Margin="10,0,0,0" VerticalAlignment="Center">
-                            <TextBlock x:Name="PreviewTitle" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}"
+                            <TextBlock x:Name="PreviewTitle" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}"
                                        TextWrapping="Wrap" MaxHeight="36" TextTrimming="CharacterEllipsis"/>
                             <TextBlock x:Name="PreviewMeta" Margin="0,3,0,0" FontSize="12"
-                                       Foreground="{StaticResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis"/>
+                                       Foreground="{DynamicResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis"/>
                             <CheckBox x:Name="PlaylistOption" Margin="0,6,0,0" Visibility="Collapsed" Style="{StaticResource DarkCheckBox}"/>
+                            <TextBlock x:Name="DenoTip" Margin="0,6,0,0" FontSize="12" TextWrapping="Wrap" Visibility="Collapsed"
+                                       Foreground="{DynamicResource TextSecondaryBrush}">
+                                <Run Text="Some YouTube qualities need Deno."/>
+                                <Hyperlink Click="DenoInstall_Click" ToolTip="Installs Deno with winget (free, from deno.com)">Install Deno</Hyperlink>
+                                <Run Text=" · "/>
+                                <Hyperlink Click="DenoHide_Click" ToolTip="Don't show this again">Hide</Hyperlink>
+                            </TextBlock>
                         </StackPanel>
                     </Grid>
                 </Border>
@@ -453,10 +457,10 @@
                     </Grid.ColumnDefinitions>
 
                     <StackPanel>
-                        <TextBlock Text="Type" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}"/>
+                        <TextBlock Text="Type" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondaryBrush}"/>
                         <Border Margin="0,6,0,0" Height="36" CornerRadius="7"
-                                Background="{StaticResource InputBrush}"
-                                BorderBrush="{StaticResource InputBorderBrush}" BorderThickness="1">
+                                Background="{DynamicResource InputBrush}"
+                                BorderBrush="{DynamicResource InputBorderBrush}" BorderThickness="1">
                             <UniformGrid Columns="2">
                                 <RadioButton x:Name="VideoOption" Content="Video" Style="{StaticResource SegmentStyle}" Checked="Kind_Changed"/>
                                 <RadioButton x:Name="AudioOption" Content="Audio" Style="{StaticResource SegmentStyle}" Checked="Kind_Changed"/>
@@ -465,21 +469,50 @@
                     </StackPanel>
 
                     <StackPanel Grid.Column="1" Width="100" Margin="12,0,0,0">
-                        <TextBlock Text="Format" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}"/>
+                        <TextBlock Text="Format" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondaryBrush}"/>
                         <ComboBox x:Name="FormatSelector" Margin="0,6,0,0" SelectionChanged="Format_Changed"/>
                     </StackPanel>
 
                     <StackPanel Grid.Column="2" Margin="12,0,0,0">
-                        <TextBlock x:Name="QualityLabel" Text="Quality" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}"/>
+                        <TextBlock x:Name="QualityLabel" Text="Quality" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondaryBrush}"/>
                         <ComboBox x:Name="QualitySelector" Margin="0,6,0,0" SelectionChanged="Quality_Changed"/>
                     </StackPanel>
                 </Grid>
 
                 <!-- Trim -->
                 <StackPanel Margin="0,12,0,0">
-                    <CheckBox x:Name="TrimOption" Content="Trim" Height="22" Style="{StaticResource DarkCheckBox}"
-                              Checked="Trim_Changed" Unchecked="Trim_Changed"/>
+                    <DockPanel>
+                        <CheckBox x:Name="SubtitlesOption" DockPanel.Dock="Right" Content="Subtitles" Height="22"
+                                  Style="{StaticResource DarkCheckBox}" Checked="Subtitles_Changed" Unchecked="Subtitles_Changed"/>
+                        <CheckBox x:Name="CoverOption" DockPanel.Dock="Right" Content="Cover from video" Height="22" Visibility="Collapsed"
+                                  ToolTip="Use a frame of the video you choose as the cover of the MP3 or M4A, instead of the thumbnail"
+                                  Style="{StaticResource DarkCheckBox}" Checked="Cover_Changed" Unchecked="Cover_Changed"/>
+                        <CheckBox x:Name="TrimOption" Content="Trim" Height="22" HorizontalAlignment="Left" Style="{StaticResource DarkCheckBox}"
+                                  Checked="Trim_Changed" Unchecked="Trim_Changed"/>
+                    </DockPanel>
                     <StackPanel x:Name="TrimPanel" Visibility="Collapsed" Margin="0,8,0,0">
+                        <!-- Frames at both handles, read straight from a small stream of the video. -->
+                        <Grid x:Name="TrimFrames" Visibility="Collapsed" Margin="0,0,0,10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="10"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Border Height="126" CornerRadius="5" Background="{DynamicResource ThumbnailBrush}" ClipToBounds="True">
+                                <Grid>
+                                    <Image x:Name="StartFrame" Stretch="Uniform"/>
+                                    <TextBlock x:Name="StartFrameText" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                               FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}"/>
+                                </Grid>
+                            </Border>
+                            <Border Grid.Column="2" Height="126" CornerRadius="5" Background="{DynamicResource ThumbnailBrush}" ClipToBounds="True">
+                                <Grid>
+                                    <Image x:Name="EndFrame" Stretch="Uniform"/>
+                                    <TextBlock x:Name="EndFrameText" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                               FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}"/>
+                                </Grid>
+                            </Border>
+                        </Grid>
                         <local:RangeSlider x:Name="TrimSlider" RangeChanged="TrimSlider_RangeChanged"/>
                         <Grid Margin="0,8,0,0">
                             <Grid.ColumnDefinitions>
@@ -488,19 +521,38 @@
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
                             <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="Start" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}"/>
+                                <TextBlock Text="Start" VerticalAlignment="Center" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}"/>
                                 <TextBox x:Name="TrimStartBox" Width="74" Height="30" Margin="6,0,0,0" FontSize="13" ToolTip="E.g. 1:20 (empty = beginning)"
                                          LostFocus="TrimBox_Commit" KeyDown="TrimBox_KeyDown"/>
                             </StackPanel>
                             <TextBlock x:Name="TrimLengthText" Grid.Column="1" HorizontalAlignment="Center" VerticalAlignment="Center"
-                                       FontSize="12" Foreground="{StaticResource TextSecondaryBrush}"/>
+                                       FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}"/>
                             <StackPanel Grid.Column="2" Orientation="Horizontal">
-                                <TextBlock Text="End" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}"/>
+                                <TextBlock Text="End" VerticalAlignment="Center" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}"/>
                                 <TextBox x:Name="TrimEndBox" Width="74" Height="30" Margin="6,0,0,0" FontSize="13" ToolTip="E.g. 2:45 (empty = end)"
                                          LostFocus="TrimBox_Commit" KeyDown="TrimBox_KeyDown"/>
                             </StackPanel>
                         </Grid>
                     </StackPanel>
+                    <!-- Audio cover: a frame of the video, chosen with a one-handle slider. -->
+                    <Grid x:Name="CoverPanel" Visibility="Collapsed" Margin="0,8,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Border Width="160" Height="90" CornerRadius="5" Background="{DynamicResource ThumbnailBrush}" ClipToBounds="True">
+                            <Grid>
+                                <Image x:Name="CoverFrame" Stretch="Uniform"/>
+                                <TextBlock x:Name="CoverFrameText" HorizontalAlignment="Center" VerticalAlignment="Center" TextWrapping="Wrap"
+                                           TextAlignment="Center" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}"/>
+                            </Grid>
+                        </Border>
+                        <StackPanel Grid.Column="1" Margin="14,0,0,0" VerticalAlignment="Center">
+                            <TextBlock Text="Cover" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondaryBrush}"/>
+                            <local:RangeSlider x:Name="CoverSlider" SingleHandle="True" Margin="0,8,0,0" RangeChanged="CoverSlider_RangeChanged"/>
+                            <TextBlock x:Name="CoverTimeText" Margin="0,6,0,0" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}"/>
+                        </StackPanel>
+                    </Grid>
                 </StackPanel>
 
                 <Button x:Name="DownloadButton"
@@ -510,10 +562,10 @@
                         Click="Download_Click"/>
 
                 <TextBlock x:Name="HintText" Margin="0,8,0,0" FontSize="12" Visibility="Collapsed"
-                           Foreground="#F2A0A3" TextWrapping="Wrap"/>
+                           Foreground="{DynamicResource ErrorTextBrush}" TextWrapping="Wrap"/>
 
                 <TextBlock x:Name="EmptyHint" Margin="0,12,0,0" FontSize="12" TextAlignment="Center"
-                           Foreground="{StaticResource TextSecondaryBrush}"
+                           Foreground="{DynamicResource TextSecondaryBrush}"
                            Text="Copy a link and it pastes itself. You can queue several."/>
 
                 <!-- Queue -->
@@ -521,19 +573,19 @@
                         Visibility="Collapsed"
                         Margin="0,12,0,0"
                         CornerRadius="7"
-                        Background="{StaticResource StatusBrush}"
-                        BorderBrush="{StaticResource SurfaceBorderBrush}"
+                        Background="{DynamicResource StatusBrush}"
+                        BorderBrush="{DynamicResource SurfaceBorderBrush}"
                         BorderThickness="1">
                     <DockPanel>
                         <Grid DockPanel.Dock="Top" Margin="12,8,8,4">
-                            <TextBlock Text="Downloads" FontWeight="SemiBold" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                            <TextBlock Text="Downloads" FontWeight="SemiBold" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center"/>
                             <Button HorizontalAlignment="Right" Content="Clear finished" Style="{StaticResource LinkButtonStyle}" Click="ClearFinished_Click"/>
                         </Grid>
                         <ScrollViewer MaxHeight="230" VerticalScrollBarVisibility="Auto">
                             <ItemsControl x:Name="QueueList">
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate>
-                                        <Border BorderBrush="{StaticResource SurfaceBorderBrush}" BorderThickness="0,1,0,0" Padding="12,8,8,8">
+                                        <Border BorderBrush="{DynamicResource SurfaceBorderBrush}" BorderThickness="0,1,0,0" Padding="12,8,8,8">
                                             <Grid>
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="*"/>
@@ -542,10 +594,11 @@
                                                 <StackPanel>
                                                     <DockPanel>
                                                         <TextBlock DockPanel.Dock="Right" Text="{Binding TrimLabel, Mode=OneTime}" FontSize="12"
-                                                                   Foreground="{StaticResource AccentBrush}" VerticalAlignment="Center"/>
-                                                        <TextBlock Text="{Binding Title}" Foreground="{StaticResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis"/>
+                                                                   Foreground="{DynamicResource AccentBrush}" VerticalAlignment="Center"/>
+                                                        <TextBlock Text="{Binding Title}" Foreground="{DynamicResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis"/>
                                                     </DockPanel>
-                                                    <TextBlock Margin="0,3,0,0" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis">
+                                                    <TextBlock Margin="0,3,0,0" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis"
+                                                               ToolTip="{Binding Error}">
                                                         <Run Text="{Binding Status, Mode=OneWay}"/><Run Text="   "/><Run Text="{Binding Detail, Mode=OneWay}"/>
                                                     </TextBlock>
                                                     <ProgressBar Margin="0,6,0,0" Height="4"
@@ -554,10 +607,13 @@
                                                                  Visibility="{Binding IsActive, Converter={StaticResource BoolToVis}}"/>
                                                 </StackPanel>
                                                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
-                                                    <Button Content="📂" ToolTip="Show file" Style="{StaticResource IconButtonStyle}"
+                                                    <Button Content="&#xE72C;" ToolTip="Retry" Style="{StaticResource IconButtonStyle}"
+                                                            Visibility="{Binding CanRetry, Converter={StaticResource BoolToVis}}"
+                                                            Click="QueueItemRetry_Click"/>
+                                                    <Button Content="&#xE838;" ToolTip="Show file" Style="{StaticResource IconButtonStyle}"
                                                             Visibility="{Binding CanShowFile, Converter={StaticResource BoolToVis}}"
                                                             Click="QueueItemShow_Click"/>
-                                                    <Button Content="✕" ToolTip="Cancel / remove" Style="{StaticResource IconButtonStyle}"
+                                                    <Button Content="&#xE711;" ToolTip="Cancel / remove" Style="{StaticResource IconButtonStyle}"
                                                             Click="QueueItemAction_Click"/>
                                                 </StackPanel>
                                             </Grid>
@@ -577,7 +633,7 @@
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
                     <TextBlock Text="Save to:" FontSize="12" VerticalAlignment="Center"
-                               Foreground="{StaticResource TextSecondaryBrush}"/>
+                               Foreground="{DynamicResource TextSecondaryBrush}"/>
                     <Button x:Name="ChangeFolderButton"
                             Grid.Column="1"
                             Margin="6,0,10,0"

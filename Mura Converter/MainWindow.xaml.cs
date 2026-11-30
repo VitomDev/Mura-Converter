@@ -5,6 +5,7 @@ using System.Media;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media.Imaging;
 using Microsoft.Win32;
 
@@ -43,6 +44,7 @@ public partial class MainWindow : Window
     private Notifier? notifierInstance;
     private Notifier notifier => notifierInstance ??= new Notifier(RestoreWindow);
     private Task? updateTask;
+    private Task? cleanupTask;
     private bool processing;
     private bool quietMode;
     private bool loadingUi = true;
@@ -53,10 +55,14 @@ public partial class MainWindow : Window
     internal MainWindow(LaunchArgs launch)
     {
         InitializeComponent();
+        Theme.Apply(Resources);
+        SourceInitialized += (_, _) => HwndSource.FromHwnd(new WindowInteropHelper(this).Handle)?.AddHook(ThemeHook);
 
         QueueList.ItemsSource = queue;
         VideoOption.IsChecked = settings.Kind == MediaKind.Video;
         AudioOption.IsChecked = settings.Kind == MediaKind.Audio;
+        SubtitlesOption.IsChecked = settings.Subtitles;
+        SubtitlesOption.ToolTip = SubtitlesTooltip();
         loadingUi = false;
         RefreshOptions();
         RefreshFolderLabel();
@@ -76,6 +82,9 @@ public partial class MainWindow : Window
                 UrlBox.Focus();
             HandleLaunch(launch, fromOtherInstance: false);
         };
+
+        // Nothing is downloading yet: clear what an earlier session left half-downloaded.
+        cleanupTask = Task.Run(YtDlpService.CleanTemp);
 
         // yt-dlp must track YouTube's changes; refresh it at most once a day, silently in the background.
         if (DateTime.Now - settings.LastUpdateCheck > TimeSpan.FromDays(1))
@@ -216,6 +225,7 @@ public partial class MainWindow : Window
         if (!YtDlpService.LooksLikeUrl(url))
         {
             preview = null;
+            ResetFrames();
             PreviewCard.Visibility = Visibility.Collapsed;
             SetTrimDuration(null);
             return;
@@ -227,6 +237,8 @@ public partial class MainWindow : Window
         var cts = new CancellationTokenSource();
         previewCts = cts;
         preview = null;
+        ResetFrames();
+        DenoTip.Visibility = Visibility.Collapsed;
         PreviewCard.Visibility = Visibility.Visible;
         PreviewTitle.Text = "Loading info…";
         PreviewMeta.Text = "";
@@ -243,8 +255,12 @@ public partial class MainWindow : Window
                 return;
 
             preview = (url, info);
+            DenoTip.Visibility = !settings.HideDenoTip && YtDlpService.IsYouTube(url) && !YtDlpService.HasDeno()
+                ? Visibility.Visible
+                : Visibility.Collapsed;
             SetTrimDuration(info.Duration);
             PreviewTitle.Text = info.Title;
+            PreviewMeta.ToolTip = null;
             PreviewMeta.Text = string.Join("  ·  ", new[]
             {
                 info.Uploader,
@@ -280,7 +296,8 @@ public partial class MainWindow : Window
             if (cts.IsCancellationRequested)
                 return;
             PreviewTitle.Text = "Could not read the link";
-            PreviewMeta.Text = FirstLine(ex.Message);
+            PreviewMeta.Text = YtDlpService.FriendlyError(ex.Message);
+            PreviewMeta.ToolTip = FirstLine(ex.Message);
         }
     }
 
@@ -307,9 +324,29 @@ public partial class MainWindow : Window
         RefreshOptions();
     }
 
+    private void Subtitles_Changed(object sender, RoutedEventArgs e)
+    {
+        if (loadingUi)
+            return;
+        settings.Subtitles = SubtitlesOption.IsChecked == true;
+        settings.Save();
+    }
+
+    private static string SubtitlesTooltip()
+    {
+        var culture = System.Globalization.CultureInfo.CurrentUICulture;
+        var language = culture.TwoLetterISOLanguageName is "en" or "iv" or ""
+            ? "English"
+            : $"{culture.Parent.NativeName} and English";
+        return $"Adds {language} subtitles into the video when it has them (auto-generated if needed). Not for trimmed clips.";
+    }
+
     private void RefreshOptions()
     {
         var isAudio = SelectedKind == MediaKind.Audio;
+        SubtitlesOption.Visibility = isAudio ? Visibility.Collapsed : Visibility.Visible;
+        CoverOption.Visibility = CoverAvailable ? Visibility.Visible : Visibility.Collapsed;
+        RefreshCover();
         // The same selector lists audio or video containers depending on the chosen kind.
         var wasLoading = loadingUi;
         loadingUi = true;
@@ -370,6 +407,7 @@ public partial class MainWindow : Window
     private void Trim_Changed(object sender, RoutedEventArgs e)
     {
         TrimPanel.Visibility = TrimOption.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        RefreshFrames();
     }
 
     private TimeSpan? trimDuration;
@@ -380,12 +418,18 @@ public partial class MainWindow : Window
         trimDuration = duration;
         TrimSlider.IsEnabled = duration.HasValue;
         TrimSlider.SetMaximum(duration?.TotalSeconds ?? 1);
+        CoverOption.IsEnabled = duration.HasValue;
+        CoverSlider.SetMaximum(duration?.TotalSeconds ?? 1);
+        // A third in is more telling than the first frame, which is often black.
+        CoverSlider.SetRange(0, (duration?.TotalSeconds ?? 0) / 3);
         if (duration.HasValue)
         {
             TrimStartBox.Text = YtDlpService.FormatDuration(TimeSpan.Zero);
             TrimEndBox.Text = YtDlpService.FormatDuration(duration.Value);
         }
         UpdateTrimLength();
+        RefreshFrames();
+        RefreshCover();
     }
 
     private void TrimSlider_RangeChanged(object? sender, EventArgs e)
@@ -393,6 +437,336 @@ public partial class MainWindow : Window
         TrimStartBox.Text = YtDlpService.FormatDuration(TimeSpan.FromSeconds(TrimSlider.Start));
         TrimEndBox.Text = YtDlpService.FormatDuration(TimeSpan.FromSeconds(TrimSlider.End));
         UpdateTrimLength();
+        RequestFrame(0, TrimSlider.Start);
+        RequestFrame(1, TrimSlider.End);
+        Scrub(TrimSlider);
+    }
+
+    // ---------- Video frames: trim preview, the handle bubble and the audio cover ----------
+
+    // A small stream of the current link; frames are read from it one by one, nothing is downloaded.
+    private string? frameUrl;
+    private Task<PreviewStream?>? frameStream;
+    private CancellationTokenSource? frameStreamCts;
+    private readonly Dictionary<int, Task<BitmapSource?>> frames = new();
+    private readonly CancellationTokenSource?[] frameCts = new CancellationTokenSource?[2];
+    private readonly int[] shownFrame = { -1, -1 };
+    private RangeSlider? scrubSlider;
+    private int scrubWanted = -1;
+    private bool scrubbing;
+    private int shownCover = -1;
+    private CancellationTokenSource? coverCts;
+
+    private void ResetFrames()
+    {
+        frameStreamCts?.Cancel();
+        frameStreamCts = null;
+        frameStream = null;
+        frameUrl = null;
+        frames.Clear();
+        for (var side = 0; side < 2; side++)
+        {
+            frameCts[side]?.Cancel();
+            frameCts[side] = null;
+            shownFrame[side] = -1;
+        }
+        coverCts?.Cancel();
+        coverCts = null;
+        shownCover = -1;
+        scrubWanted = -1;
+        StartFrame.Source = null;
+        EndFrame.Source = null;
+        CoverFrame.Source = null;
+        StartFrameText.Text = "";
+        EndFrameText.Text = "";
+        CoverFrameText.Text = "";
+        TrimFrames.Visibility = Visibility.Collapsed;
+    }
+
+    /// <summary>Starts reading frames of the previewed link. False while there is no link of known length.</summary>
+    private bool EnsureFrameStream()
+    {
+        if (preview is not { } current || trimDuration == null)
+            return false;
+
+        if (frameUrl != current.Url)
+        {
+            ResetFrames();
+            frameUrl = current.Url;
+            frameStreamCts = new CancellationTokenSource();
+            // Usually known from the preview already; otherwise ask yt-dlp for it.
+            frameStream = current.Info.Stream is { } known
+                ? Task.FromResult<PreviewStream?>(known)
+                : YtDlpService.GetPreviewStreamAsync(current.Url, frameStreamCts.Token);
+            _ = PrefetchFramesAsync(frameStreamCts.Token);
+        }
+        return true;
+    }
+
+    /// <summary>The last whole second that still has a frame (the very end often has none).</summary>
+    private int ClampSecond(double seconds) =>
+        (int)Math.Round(Math.Clamp(seconds, 0, Math.Max((trimDuration?.TotalSeconds ?? 0) - 1, 0)));
+
+    /// <summary>The frame at a second, loaded once and shared by everything that shows it.</summary>
+    private Task<BitmapSource?> FrameAt(int second)
+    {
+        if (!frames.TryGetValue(second, out var task))
+        {
+            task = LoadFrameAsync(frameStream, second, frameStreamCts?.Token ?? CancellationToken.None);
+            frames[second] = task;
+        }
+        return task;
+    }
+
+    private static async Task<BitmapSource?> LoadFrameAsync(Task<PreviewStream?>? source, int second, CancellationToken token)
+    {
+        try
+        {
+            if (source == null || await source is not { } stream)
+                return null;
+            var bytes = await YtDlpService.GrabFrameAsync(stream, second, token);
+            if (bytes == null)
+                return null;
+
+            var bitmap = new BitmapImage();
+            bitmap.BeginInit();
+            bitmap.CacheOption = BitmapCacheOption.OnLoad;
+            bitmap.StreamSource = new MemoryStream(bytes);
+            bitmap.EndInit();
+            bitmap.Freeze();
+            return bitmap;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private async Task<bool> HasNoVideoAsync() => frameStream is { } source && await source == null;
+
+    private BitmapSource? NearestFrame(int second) => frames
+        .Where(f => f.Value.IsCompletedSuccessfully && f.Value.Result != null)
+        .OrderBy(f => Math.Abs(f.Key - second))
+        .Select(f => f.Value.Result)
+        .FirstOrDefault();
+
+    /// <summary>A dozen frames spread over the video, so a moving handle has a close one to show at once.</summary>
+    private async Task PrefetchFramesAsync(CancellationToken token)
+    {
+        try
+        {
+            // The frames at the handles go first.
+            await Task.Delay(1500, token);
+            var length = trimDuration?.TotalSeconds ?? 0;
+            for (var i = 1; i <= 12 && !token.IsCancellationRequested; i++)
+                await FrameAt(ClampSecond(length * i / 13));
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    private static void ShowFrame(Image image, TextBlock text, BitmapSource? bitmap)
+    {
+        image.Source = bitmap;
+        image.Opacity = 1;
+        text.Text = bitmap == null ? "No preview" : "";
+    }
+
+    /// <summary>While trimming a link of known length, shows the frames at both handles.</summary>
+    private void RefreshFrames()
+    {
+        if (TrimOption.IsChecked != true || !EnsureFrameStream())
+        {
+            TrimFrames.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        TrimFrames.Visibility = Visibility.Visible;
+        RequestFrame(0, TrimSlider.Start);
+        RequestFrame(1, TrimSlider.End);
+    }
+
+    /// <summary>Loads the frame for one handle (0 = start, 1 = end) once it stops moving.</summary>
+    private async void RequestFrame(int side, double seconds)
+    {
+        if (frameStream == null || TrimFrames.Visibility != Visibility.Visible)
+            return;
+
+        var second = ClampSecond(seconds);
+        if (shownFrame[side] == second)
+            return;
+        shownFrame[side] = second;
+
+        var image = side == 0 ? StartFrame : EndFrame;
+        var text = side == 0 ? StartFrameText : EndFrameText;
+        frameCts[side]?.Cancel();
+        var cts = new CancellationTokenSource();
+        frameCts[side] = cts;
+
+        if (frames.TryGetValue(second, out var known) && known.IsCompleted)
+        {
+            ShowFrame(image, text, known.Result);
+            return;
+        }
+
+        image.Opacity = 0.35;
+        text.Text = "Loading frame…";
+        try
+        {
+            // While a handle is dragged, only the place where it stops is worth fetching.
+            await Task.Delay(250, cts.Token);
+            var bitmap = await FrameAt(second);
+            if (cts.IsCancellationRequested)
+                return;
+            if (await HasNoVideoAsync())
+            {
+                // Audio-only link: nothing to show.
+                TrimFrames.Visibility = Visibility.Collapsed;
+                return;
+            }
+            ShowFrame(image, text, bitmap);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            if (frameCts[side] == cts)
+                image.Opacity = 1;
+        }
+    }
+
+    /// <summary>
+    /// Keeps the bubble of a moving handle showing the frame under it: the nearest frame already
+    /// loaded at once, then the exact one. One frame loads at a time, always for the latest position.
+    /// </summary>
+    private async void Scrub(RangeSlider slider)
+    {
+        if (frameStream == null)
+            return;
+
+        var second = ClampSecond(slider.ActiveValue);
+        scrubSlider = slider;
+        scrubWanted = second;
+        slider.ShowFrame(NearestFrame(second));
+        if (scrubbing)
+            return;
+
+        scrubbing = true;
+        try
+        {
+            while (scrubWanted >= 0)
+            {
+                var want = scrubWanted;
+                var bitmap = await FrameAt(want);
+                if (scrubWanted == want)
+                {
+                    scrubSlider?.ShowFrame(bitmap);
+                    scrubWanted = -1;
+                }
+                else if (scrubWanted >= 0)
+                {
+                    scrubSlider?.ShowFrame(NearestFrame(scrubWanted));
+                }
+            }
+        }
+        finally
+        {
+            scrubbing = false;
+        }
+    }
+
+    // ---------- Audio cover from a video frame ----------
+
+    private bool CoverAvailable => SelectedKind == MediaKind.Audio && SelectedAudioFormat is AudioFormat.Mp3 or AudioFormat.M4a;
+
+    private void Cover_Changed(object sender, RoutedEventArgs e) => RefreshCover();
+
+    private void RefreshCover()
+    {
+        if (CoverOption.IsChecked != true || !CoverAvailable || !EnsureFrameStream())
+        {
+            CoverPanel.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        CoverPanel.Visibility = Visibility.Visible;
+        RequestCover();
+    }
+
+    private void CoverSlider_RangeChanged(object? sender, EventArgs e)
+    {
+        Scrub(CoverSlider);
+        RequestCover();
+    }
+
+    private async void RequestCover()
+    {
+        if (frameStream == null || CoverPanel.Visibility != Visibility.Visible)
+            return;
+
+        var second = ClampSecond(CoverSlider.End);
+        CoverTimeText.Text = "Frame at " + YtDlpService.FormatDuration(TimeSpan.FromSeconds(second));
+        if (shownCover == second)
+            return;
+        shownCover = second;
+
+        coverCts?.Cancel();
+        var cts = new CancellationTokenSource();
+        coverCts = cts;
+        CoverFrame.Opacity = 0.35;
+        CoverFrameText.Text = CoverFrame.Source == null ? "Loading frame…" : "";
+        try
+        {
+            await Task.Delay(150, cts.Token);
+            var bitmap = await FrameAt(second);
+            if (cts.IsCancellationRequested)
+                return;
+            if (await HasNoVideoAsync())
+            {
+                CoverFrame.Source = null;
+                CoverFrameText.Text = "This link has no video";
+                return;
+            }
+            ShowFrame(CoverFrame, CoverFrameText, bitmap);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            if (coverCts == cts)
+                CoverFrame.Opacity = 1;
+        }
+    }
+
+    // ---------- Deno ----------
+
+    private void DenoInstall_Click(object sender, RoutedEventArgs e)
+    {
+        DenoTip.Visibility = Visibility.Collapsed;
+        try
+        {
+            // A visible console, so winget's progress and prompts are on screen. Mura reads the
+            // updated PATH for every download, so Deno works without restarting it.
+            Process.Start(new ProcessStartInfo("cmd.exe",
+                "/k winget install --id DenoLand.Deno --exact --source winget && echo. && echo Deno is installed: you can close this window.")
+            {
+                UseShellExecute = true,
+            });
+        }
+        catch
+        {
+            Process.Start(new ProcessStartInfo("https://docs.deno.com/runtime/getting_started/installation/") { UseShellExecute = true });
+        }
+    }
+
+    private void DenoHide_Click(object sender, RoutedEventArgs e)
+    {
+        settings.HideDenoTip = true;
+        settings.Save();
+        DenoTip.Visibility = Visibility.Collapsed;
     }
 
     private void TrimBox_KeyDown(object sender, KeyEventArgs e)
@@ -480,12 +854,21 @@ public partial class MainWindow : Window
         var wholePlaylist = PlaylistOption.Visibility == Visibility.Visible && PlaylistOption.IsChecked == true;
         var title = wholePlaylist ? info?.PlaylistTitle ?? info?.Title : info?.Title;
 
-        Enqueue(BuildRequest(url, settings.OutputFolder, wholePlaylist, start, end), title ?? url);
+        var request = BuildRequest(url, settings.OutputFolder, wholePlaylist, start, end);
+        if (CoverOption.IsChecked == true && CoverAvailable && !wholePlaylist)
+        {
+            // The cover is taken from a sharper stream than the 360p preview, when there is one.
+            var coverStream = info?.CoverStream ?? (frameStream is { IsCompletedSuccessfully: true } f ? f.Result : null);
+            if (coverStream != null)
+                request = request with { CoverStream = coverStream, CoverSeconds = ClampSecond(CoverSlider.End) };
+        }
+        Enqueue(request, title ?? url);
 
         // Ready for the next link.
         lastClipboardUrl = url;
         UrlBox.Clear();
         TrimOption.IsChecked = false;
+        CoverOption.IsChecked = false;
         TrimStartBox.Clear();
         TrimEndBox.Clear();
         UrlBox.Focus();
@@ -499,7 +882,7 @@ public partial class MainWindow : Window
         var audioFormat = kindOverride == MediaKind.Audio ? AudioFormat.Mp3 : SelectedAudioFormat;
         var videoFormat = kindOverride == MediaKind.Video ? VideoFormat.Mp4 : SelectedVideoFormat;
         var quality = kind == MediaKind.Audio ? settings.AudioBitrate : settings.VideoHeight;
-        return new DownloadRequest(url, kind, audioFormat, videoFormat, quality, wholePlaylist, start, end, folder);
+        return new DownloadRequest(url, kind, audioFormat, videoFormat, quality, wholePlaylist, start, end, folder, settings.Subtitles);
     }
 
     private void Enqueue(DownloadRequest request, string title)
@@ -525,8 +908,19 @@ public partial class MainWindow : Window
                 SetHint(null);
             }
 
-            while (queue.FirstOrDefault(i => i.State == QueueState.Pending) is { } next)
-                await RunItemAsync(next);
+            if (cleanupTask != null)
+                await cleanupTask;
+
+            do
+            {
+                while (queue.FirstOrDefault(i => i.State == QueueState.Pending) is { } next)
+                    await RunItemAsync(next);
+
+                // The queue is empty: partial files of canceled or failed downloads are no longer needed.
+                await Task.Run(YtDlpService.CleanTemp);
+            }
+            // A link added while cleaning would otherwise wait for the next one.
+            while (queue.Any(i => i.State == QueueState.Pending));
         }
         finally
         {
@@ -583,9 +977,10 @@ public partial class MainWindow : Window
             item.IsIndeterminate = false;
             item.Percent = 0;
             item.Status = "Error";
-            item.Detail = FirstLine(ex.Message);
+            item.Detail = YtDlpService.FriendlyError(ex.Message);
+            item.Error = FirstLine(ex.Message);
             if (!IsActive)
-                notifier.Show("Download failed", item.Title, isError: true);
+                notifier.Show("Download failed", $"{item.Title}\n{item.Detail}", isError: true);
             SystemSounds.Hand.Play();
         }
     }
@@ -610,6 +1005,15 @@ public partial class MainWindow : Window
         }
 
         RefreshQueuePanel();
+    }
+
+    private void QueueItemRetry_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is not QueueItem { CanRetry: true } item)
+            return;
+
+        item.Retry();
+        _ = ProcessQueueAsync();
     }
 
     private void QueueItemShow_Click(object sender, RoutedEventArgs e)
@@ -670,6 +1074,16 @@ public partial class MainWindow : Window
     }
 
     // ---------- Window chrome ----------
+
+    private const int WM_SETTINGCHANGE = 0x001A;
+
+    // Light/dark mode can change while Mura is open.
+    private IntPtr ThemeHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == WM_SETTINGCHANGE && System.Runtime.InteropServices.Marshal.PtrToStringUni(lParam) == "ImmersiveColorSet")
+            Theme.Apply(Resources);
+        return IntPtr.Zero;
+    }
 
     private void SetHint(string? text)
     {

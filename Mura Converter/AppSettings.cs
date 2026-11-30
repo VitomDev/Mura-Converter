@@ -18,6 +18,8 @@ internal sealed class AppSettings
     public VideoFormat VideoFormat { get; set; } = VideoFormat.Mp4;
     public int VideoHeight { get; set; } = 1080;
     public int AudioBitrate { get; set; } = 320;
+    public bool Subtitles { get; set; }
+    public bool HideDenoTip { get; set; }
     public DateTime LastUpdateCheck { get; set; } = DateTime.MinValue;
 
     public static AppSettings Load()
