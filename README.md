@@ -45,6 +45,7 @@ Download `MuraSetup.exe` from [Releases](https://github.com/VitomDev/Mura-Conver
 > 🧰 **Recommended:** install it with [Vitool Box](https://github.com/VitomDev/Vitool-Box), which keeps all VitomDev apps in one place and installs or removes them with a switch.
 
 - Per-user install, no admin rights and no .NET needed
+- Upgrading keeps your settings; uninstalling removes them along with any leftover partial downloads
 
 Optional: installing [Deno](https://deno.com) (`winget install DenoLand.Deno`) lets yt-dlp see every YouTube format. Mura points it out on YouTube links when it is missing, can install it for you, and picks it up without a restart.
 
@@ -113,7 +114,7 @@ See [third-party notices](THIRD-PARTY-NOTICES.md) for licenses.
 
 ## 🪟 Compatibility
 
-Windows 10 and Windows 11, 64-bit.
+Windows 10 (version 1809 or newer) and Windows 11, 64-bit.
 
 ---
 
