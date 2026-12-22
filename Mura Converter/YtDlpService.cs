@@ -908,6 +908,8 @@ internal static class YtDlpService
         startInfo.Environment["PYTHONUTF8"] = "1";
         startInfo.Environment["PATH"] = CurrentPath();
 
+        // The user's own yt-dlp settings could change names, folders or formats behind Mura's back.
+        startInfo.ArgumentList.Add("--ignore-config");
         foreach (var argument in arguments)
             startInfo.ArgumentList.Add(argument);
 
