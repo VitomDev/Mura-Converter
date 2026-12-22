@@ -307,6 +307,7 @@ internal static class YtDlpService
             if (plan is { IsDone: true })
                 return (session.Result(0), false);
 
+            session.WriteTarget();
             string? list = null;
             if (plan?.List is { } entries)
             {

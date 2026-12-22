@@ -27,16 +27,23 @@ internal sealed record Recovered(string Title, string Path, string Folder, strin
 internal sealed class Deliveries
 {
     internal const string JournalName = "undelivered.json";
+    // The files that were on the list at some time: yt-dlp's own list also names them, but they are not news.
+    internal const string ListedName = "listed.txt";
     private static readonly HashSet<string> Kept = new(StringComparer.OrdinalIgnoreCase);
+    // The private folders of this session: their files are saved by their own downloads.
+    private static readonly HashSet<string> Own = new(StringComparer.OrdinalIgnoreCase);
     // Files that could not be delivered, and their size.
     private static readonly Dictionary<string, long> Stuck = new(StringComparer.OrdinalIgnoreCase);
     private static readonly object Resolving = new();
+    private static readonly string[] PartialExtensions = { ".part", ".ytdl", ".temp", ".tmp", ".aria2" };
 
     private readonly string staging;
     private readonly List<Delivery> pending;
 
     public Deliveries(string staging) : this(staging, new List<Delivery>())
     {
+        lock (Kept)
+            Own.Add(staging);
     }
 
     private Deliveries(string staging, List<Delivery> pending)
@@ -51,14 +58,48 @@ internal sealed class Deliveries
 
     private static string NewProvisional() => $"mura-{Guid.NewGuid():N}.part";
 
-    public Delivery Add(string file, string folder, string name, string? record = null, PlaylistItem? item = null)
+    /// <summary>
+    /// Puts a file on the list, or changes its place there. In the same step takes off the ones it
+    /// <paramref name="replaces"/>: the parts of a show, once they are joined.
+    /// </summary>
+    public Delivery Add(string file, string folder, string name, string? record = null, PlaylistItem? item = null, IEnumerable<string>? replaces = null)
     {
         var delivery = new Delivery(Path.GetFileName(file), Path.GetFullPath(folder), name, NewProvisional(), record, item);
+        TakeOff((replaces ?? Array.Empty<string>()).Append(file));
         pending.Add(delivery);
         lock (Kept)
             Kept.Add(staging);
         SaveJournal();
+        MarkListed(delivery.File);
         return delivery;
+    }
+
+    /// <summary>Takes files off the list because they are not wanted.</summary>
+    public void Forget(IEnumerable<string> files)
+    {
+        TakeOff(files);
+        SaveJournal();
+    }
+
+    private void TakeOff(IEnumerable<string> files)
+    {
+        var names = files.Select(Path.GetFileName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        pending.RemoveAll(d => names.Contains(d.File));
+    }
+
+    private void MarkListed(string file)
+    {
+        try
+        {
+            using var stream = new FileStream(Path.Combine(staging, ListedName), FileMode.Append, FileAccess.Write);
+            stream.Write(System.Text.Encoding.UTF8.GetBytes(file + "\n"));
+            stream.Flush(flushToDisk: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // At worst the next session saves something twice.
+            ErrorLog.Write(ex);
+        }
     }
 
     /// <summary>
@@ -192,7 +233,47 @@ internal sealed class Deliveries
             if (Kept.Contains(staging))
                 return true;
         }
-        return File.Exists(Path.Combine(staging, JournalName));
+        return File.Exists(Path.Combine(staging, JournalName)) || HasUnlisted(staging);
+    }
+
+    private static bool HasUnlisted(string staging)
+    {
+        try
+        {
+            return Unlisted(staging).Any();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Not deleted without knowing.
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// What yt-dlp finished and Mura did not have time to put on the list, because it was killed. Only
+    /// files that yt-dlp wrote down as finished: never partial ones.
+    /// </summary>
+    private static IEnumerable<DownloadSession.LoggedFile> Unlisted(string staging)
+    {
+        var listed = Path.Combine(staging, ListedName);
+        var known = (File.Exists(listed) ? File.ReadAllLines(listed) : Array.Empty<string>()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return DownloadSession.ReadLoggedFiles(staging)
+            .Where(f => !known.Contains(Path.GetFileName(f.Path)) && File.Exists(Path.Combine(staging, Path.GetFileName(f.Path))));
+    }
+
+    private static List<Delivery> ReadPending(string staging)
+    {
+        var pending = File.Exists(Path.Combine(staging, JournalName)) ? ReadJournal(staging) : new();
+        foreach (var file in Unlisted(staging).ToList())
+        {
+            if (pending.Any(d => d.File.Equals(Path.GetFileName(file.Path), StringComparison.OrdinalIgnoreCase)))
+                continue;
+            var delivery = file.Folder == null ? null : new Delivery(Path.GetFileName(file.Path), file.Folder, file.Name, NewProvisional());
+            if (!IsValid(delivery) || !Path.Combine(staging, delivery!.File).Equals(file.Path, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"The list of finished files in {staging} is damaged.");
+            pending.Add(delivery);
+        }
+        return pending;
     }
 
     /// <summary>Finishes what an earlier session left pending. Slow if it goes to another drive.</summary>
@@ -207,17 +288,16 @@ internal sealed class Deliveries
             // Not those of this session.
             lock (Kept)
             {
-                if (Kept.Contains(staging))
+                if (Own.Contains(staging) || Kept.Contains(staging))
                     continue;
             }
-            var journal = Path.Combine(staging, JournalName);
-            if (!File.Exists(journal))
+            if (!HasPending(staging))
                 continue;
 
             List<Delivery> pending;
             try
             {
-                pending = ReadJournal(staging);
+                pending = ReadPending(staging);
             }
             catch (Exception ex)
             {
@@ -228,6 +308,7 @@ internal sealed class Deliveries
             }
 
             var deliveries = new Deliveries(staging, pending);
+            deliveries.SaveJournal();
             foreach (var delivery in pending.ToArray())
             {
                 var title = Path.GetFileName(delivery.Name);
@@ -277,6 +358,7 @@ internal sealed class Deliveries
         {
             return d is { File: not null, Folder: not null, Name: not null, Provisional: not null } &&
                    Regex.IsMatch(d.File, @"\A(joined-)?[0-9]{5,}\.[A-Za-z0-9_-]{1,40}\z") &&
+                   !PartialExtensions.Contains(Path.GetExtension(d.File).ToLowerInvariant()) &&
                    Regex.IsMatch(d.Provisional, @"\Amura-[0-9a-f]{32}\.part\z") &&
                    Path.IsPathFullyQualified(d.Folder) && Path.GetFullPath(d.Folder) == d.Folder &&
                    !d.Folder.Split('\\', '/').Contains("..") && !d.Folder.StartsWith(@"\\.\") &&

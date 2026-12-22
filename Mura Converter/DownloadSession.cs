@@ -22,11 +22,17 @@ internal sealed class DownloadSession
 
     /// <summary>Where yt-dlp writes down, in order, what it starts and finishes.</summary>
     internal const string LogName = "finished.txt";
-    internal const string StartMark = "start ", FileMark = "file ", ListMark = "list ";
+    internal const string TargetMark = "to ", StartMark = "start ", FileMark = "file ", ListMark = "list ";
 
     // The files a download can leave when a step after it fails.
     private static readonly string[] MediaExtensions =
         { ".mp4", ".mkv", ".webm", ".mov", ".m4v", ".3gp", ".flv", ".avi", ".ts", ".mp3", ".m4a", ".opus", ".ogg", ".oga", ".aac", ".flac", ".wav", ".mka" };
+
+    /// <summary>Where the files of a run go: with their names, all that is needed to save them later.</summary>
+    private sealed record Target(string Folder, bool WholePlaylist, TimeSpan? TrimStart, TimeSpan? TrimEnd);
+
+    /// <summary>A finished file as yt-dlp wrote it down, and the place it has if nothing more is known. Folder is null if it is not known.</summary>
+    internal sealed record LoggedFile(string Path, string? Folder, string Name);
 
     /// <summary>A file of this run. ListId and ListTitle are those of the list it came in, if any.</summary>
     private sealed record Item(string Path, string? Title, string? Id, string? Site, string? Url, string? ListId, string? ListTitle, int? Index);
@@ -165,6 +171,37 @@ internal sealed class DownloadSession
 
     // ---------- What yt-dlp wrote down ----------
 
+    /// <summary>The first line of yt-dlp's list, for the next session if Mura is killed in this one.</summary>
+    public void WriteTarget() =>
+        File.WriteAllText(Path.Combine(staging, LogName), TargetMark + JsonSerializer.Serialize(
+            new Target(Path.GetFullPath(request.OutputFolder), request.WholePlaylist, request.TrimStart, request.TrimEnd)) + "\n");
+
+    /// <summary>The finished files that the list of a private folder names, of an earlier session.</summary>
+    internal static List<LoggedFile> ReadLoggedFiles(string staging)
+    {
+        var result = new List<LoggedFile>();
+        var path = Path.Combine(staging, LogName);
+        if (!File.Exists(path))
+            return result;
+        Target? target = null;
+        foreach (var line in File.ReadLines(path))
+        {
+            if (line.StartsWith(TargetMark, StringComparison.Ordinal))
+            {
+                try { target ??= JsonSerializer.Deserialize<Target>(line[TargetMark.Length..]); } catch (JsonException) { }
+            }
+            else if (line.StartsWith(FileMark, StringComparison.Ordinal) && ParseItem(line[FileMark.Length..], "filepath") is { } item)
+            {
+                var request = new DownloadRequest("", default, default, default, 0, target?.WholePlaylist == true, target?.TrimStart, target?.TrimEnd, "");
+                result.Add(new LoggedFile(item.Path, target?.Folder, NameOf(request, item)));
+            }
+        }
+        return result;
+    }
+
+    private static string NameOf(DownloadRequest request, Item item) =>
+        FileNames.For(request, item.Title, item.ListTitle ?? item.ListId, item.Index);
+
     /// <summary>Call it when yt-dlp has ended, before looking at NeedsWholeShow or CoverTarget.</summary>
     public void ReadToEnd() => Read();
 
@@ -217,14 +254,18 @@ internal sealed class DownloadSession
 
     private Item? ReadItem(string json, string pathField)
     {
+        var item = ParseItem(json, pathField);
+        // Only files in this download's own folder.
+        if (item == null || YtDlpService.IsInside(item.Path, staging))
+            return item;
+        AddError("yt-dlp saved a file outside its folder: " + item.Path);
+        return null;
+    }
+
+    private static Item? ParseItem(string json, string pathField)
+    {
         if (YtDlpService.ParseObject(json) is not { } info || YtDlpService.GetString(info, pathField) is not { } path)
             return null;
-        // Only files in this download's own folder.
-        if (!YtDlpService.IsInside(path, staging))
-        {
-            AddError("yt-dlp saved a file outside its folder: " + path);
-            return null;
-        }
         string? Text(string name) => YtDlpService.GetString(info, name);
         return new Item(path, Text("title"), Text("id"), Text("extractor_key"), Text("original_url"),
             Text("playlist_id"), Text("playlist_title"), YtDlpService.GetInt(info, "playlist_index"));
@@ -237,8 +278,14 @@ internal sealed class DownloadSession
         else if (item.ListId == null && item.ListTitle == null || plan?.IsPlaylist(item.ListId, item.ListTitle) == true)
             Finish(item);
         else
+        {
             waiting.Add(item);
+            // If Mura is killed before the list ends, the next session saves it as it is.
+            deliveries.Add(item.Path, request.OutputFolder, NameOf(request, item), record, PlaceIn(item));
+        }
     }
+
+    private static PlaylistItem? PlaceIn(Item item) => PlaylistRecord.ItemFor(item.ListId, item.Site, item.Id, item.Url, item.Index);
 
     private void OnListEnd(JsonElement list, IReadOnlyList<string?> types)
     {
@@ -257,7 +304,10 @@ internal sealed class DownloadSession
         if (endedInShow)
         {
             if (!request.WholePlaylist && !WholeShow && (linked > 0 || all > MaxPostItems))
+            {
                 NeedsWholeShow = true;
+                deliveries.Forget(items.Select(i => i.Path));
+            }
             else if (items.Count > 0)
                 FinishShow(items, listTitle ?? id, items.Count == count,
                     PlaceOf(url) is { } place ? PlaylistRecord.ItemFor(place.List, YtDlpService.GetString(list, "extractor_key"), id, url, place.Index) : null, url);
@@ -285,7 +335,8 @@ internal sealed class DownloadSession
         var file = complete ? Join(parts) : null;
         if (file != null)
         {
-            Finish(file, FileNames.For(request with { WholePlaylist = parent != null }, show, parent, PlaceOf(url)?.Index), place);
+            Finish(file, FileNames.For(request with { WholePlaylist = parent != null }, show, parent, PlaceOf(url)?.Index), place,
+                replaces: parts.Select(p => p.Path));
             return;
         }
 
@@ -327,13 +378,17 @@ internal sealed class DownloadSession
 
     // ---------- Delivery ----------
 
-    private void Finish(Item item) =>
-        Finish(item.Path, FileNames.For(request, item.Title, item.ListTitle ?? item.ListId, item.Index),
-            PlaylistRecord.ItemFor(item.ListId, item.Site, item.Id, item.Url, item.Index));
-
-    private void Finish(string path, string name, PlaylistItem? place)
+    private void Finish(Item item)
     {
-        var delivery = deliveries.Add(path, request.OutputFolder, name, record, place);
+        Finish(item.Path, NameOf(request, item), PlaceIn(item));
+    }
+
+    private void NoteUnconverted(Item item) =>
+        note = $"The last step of “{item.Title}” failed, so it was saved as it was downloaded.";
+
+    private void Finish(string path, string name, PlaylistItem? place, IEnumerable<string>? replaces = null)
+    {
+        var delivery = deliveries.Add(path, request.OutputFolder, name, record, place, replaces);
         if (!ReplacesCover)
         {
             Deliver(delivery);
@@ -410,8 +465,8 @@ internal sealed class DownloadSession
                 .ToList();
             if (files.Count == 0)
                 continue;
-            note = $"The last step of “{item.Title}” failed, so it was saved as it was downloaded.";
-            Finish(files[0], FileNames.For(request, item.Title, item.ListTitle ?? item.ListId, item.Index), null);
+            NoteUnconverted(item);
+            Finish(files[0], NameOf(request, item), null);
         }
     }
 

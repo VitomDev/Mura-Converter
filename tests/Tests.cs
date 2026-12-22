@@ -645,6 +645,7 @@ Test("Canceling keeps what was finished, and says so", () =>
 
 Test("If the last step fails, the download is saved as it came", () =>
 {
+
     var (session, staging, output) = NewSession(Request(MediaKind.Audio));
     Started(staging, "00001.webm", "Song", null, null);
     File.WriteAllText(Path.Combine(staging, "00001.webm"), "whole");
@@ -715,6 +716,89 @@ Test("A pending download can go to another folder or be discarded", () =>
     Deliveries.Discard(second);
     Check(!Directory.Exists(Path.GetDirectoryName(second)), "discarded");
     Equal(before, Deliveries.StuckBytes, "not counted any more");
+});
+
+// What the next session does with a private folder, as it is when Mura is killed.
+(Recovered[] Result, string Temp) Killed(string staging)
+{
+    var temp = Path.Combine(scratch, "killed-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(temp);
+    // Another path: this session does not touch its own folders. yt-dlp's list has the old one.
+    var next = Path.Combine(temp, "job");
+    Directory.Move(staging, next);
+    var log = Path.Combine(next, DownloadSession.LogName);
+    File.WriteAllText(log, File.ReadAllText(log).Replace(Json(staging)[1..^1], Json(next)[1..^1]));
+    Check(Deliveries.HasPending(next), "not a leftover");
+    return (Deliveries.Recover(temp, CancellationToken.None).ToArray(), temp);
+}
+
+Test("Killed while a list goes on, the next session saves what was finished, once", () =>
+{
+    foreach (var playlist in new[] { false, true })
+    {
+        var (session, staging, output) = NewSession(Request(playlist: playlist));
+        session.WriteTarget();
+        Finished(session, staging, "00001.mp4", "One", 1, 3);
+        Finished(session, staging, "00002.mp4", "Two", 2, 3);
+        // Finished, but Mura did not get to read it.
+        WriteFile(staging, "00003.mp4", "Three", 3, "Mix");
+        Started(staging, "00004.mp4", "Four", 4, "Mix");
+        File.WriteAllText(Path.Combine(staging, "00004.mp4.part"), "half");
+        File.WriteAllText(Path.Combine(staging, "00005.f137.mp4"), "half");
+        Equal(0, Files(output).Length, "nothing yet");
+
+        var (result, temp) = Killed(staging);
+        Equal(playlist ? @"Mix\001 - One.mp4|Mix\002 - Two.mp4|Mix\003 - Three.mp4" : "One.mp4|Three.mp4|Two.mp4", string.Join('|', Files(output)), "files");
+        Check(result.Length == 3 && result.All(r => r.Error == null) && Directory.GetDirectories(temp).Length == 0, "all saved, folder deleted");
+        Equal(0, Deliveries.Recover(temp, CancellationToken.None).Count, "only once");
+    }
+});
+
+Test("Killed after joining a show, its parts are not saved too", () =>
+{
+    var (session, staging, _) = NewSession(Request());
+    var output = NewFile("joinkill", "out", "in the way");
+    session = new DownloadSession(staging, Request() with { OutputFolder = output }, null, CancellationToken.None)
+    {
+        JoinParts = (parts, file, _) => { File.WriteAllText(file, "whole"); return Task.FromResult(true); },
+    };
+    session.WriteTarget();
+    Finished(session, staging, "00001.mp4", "One", 1, 2, "Show");
+    Finished(session, staging, "00002.mp4", "Two", 2, 2, "Show");
+    ListEnd(session, staging, "multi_video", "Show", 2);
+    session.ReadToEnd();
+    Check(File.Exists(Path.Combine(staging, "00001.mp4")), "the parts are still there");
+    File.Delete(output);
+    var (result, _) = Killed(staging);
+    Check(result.Single().Error == null, "one file");
+    Equal("Show.mp4", string.Join('|', Files(output)), "the show");
+});
+
+Test("yt-dlp's list is checked as strictly as Mura's", () =>
+{
+    var output = Path.Combine(scratch, "strict");
+    string To(string folder) => "to " + Json(new { Folder = folder, WholePlaylist = false }) + "\n";
+    var bad = new (string Name, Func<string, string> Log)[]
+    {
+        ("no folder", job => File("00001.mp4", job)),
+        ("relative folder", job => To("strict") + File("00001.mp4", job)),
+        ("folder with ..", job => To(output + @"\..\x") + File("00001.mp4", job)),
+        ("file elsewhere", job => To(output) + File("00001.mp4", @"C:\Elsewhere")),
+        ("partial", job => To(output) + File("00001.part", job)),
+        ("other name", job => To(output) + File("notes.mp4", job)),
+    };
+    static string File(string name, string folder) => "file " + Json(new { filepath = Path.Combine(folder, name), title = "x" }) + "\r\n";
+    var temp = Path.Combine(scratch, "stricttemp");
+    foreach (var (name, log) in bad)
+    {
+        var job = Path.Combine(temp, name.Replace("..", "dots"));
+        foreach (var file in new[] { "00001.mp4", "00001.part", "notes.mp4" })
+            NewFile(job, file, "whole");
+        NewFile(job, DownloadSession.LogName, log(job));
+    }
+    var result = Deliveries.Recover(temp, CancellationToken.None);
+    Check(result.Count == bad.Length && result.All(r => r.Folder == ""), "each one is told");
+    Check(Files(temp).Length == bad.Length * 4 && Files(output).Length == 0, "nothing touched");
 });
 
 Test("Recovery deletes half copies, ignores what arrived and never touches a damaged list", () =>
