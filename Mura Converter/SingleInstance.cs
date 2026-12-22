@@ -12,10 +12,24 @@ internal sealed class SingleInstance : IDisposable
 {
     private static readonly string Name = "MuraConverter-" + Environment.UserName;
 
+    // The same name for every user, so that the installer can check whether Mura is running
+    // (installer\MuraConverter.iss). It is local to the Windows session.
+    private const string RunningName = "MuraConverter.Running";
+
     private readonly Mutex mutex;
+    private readonly Mutex running = new(initiallyOwned: false, RunningName);
     private readonly CancellationTokenSource cts = new();
 
     private SingleInstance(Mutex mutex) => this.mutex = mutex;
+
+    /// <summary>Asks the running instance, if there is one, to close.</summary>
+    public static void QuitRunning()
+    {
+        if (!Mutex.TryOpenExisting(Name, out var mutex))
+            return;
+        mutex.Dispose();
+        Forward(new[] { LaunchArgs.Quit });
+    }
 
     /// <summary>Returns null if another instance is running (after forwarding the args to it).</summary>
     public static SingleInstance? TryAcquire(string[] args)
@@ -25,6 +39,12 @@ internal sealed class SingleInstance : IDisposable
             return new SingleInstance(mutex);
 
         mutex.Dispose();
+        Forward(args);
+        return null;
+    }
+
+    private static void Forward(string[] args)
+    {
         try
         {
             using var client = new NamedPipeClientStream(".", Name, PipeDirection.Out);
@@ -36,8 +56,6 @@ internal sealed class SingleInstance : IDisposable
         {
             // The other instance is closing; nothing useful to do.
         }
-
-        return null;
     }
 
     public void Listen(Action<string[]> onArgs)
@@ -70,6 +88,7 @@ internal sealed class SingleInstance : IDisposable
     public void Dispose()
     {
         cts.Cancel();
+        running.Dispose();
         mutex.Dispose();
     }
 }

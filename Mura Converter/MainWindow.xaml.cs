@@ -137,6 +137,13 @@ public partial class MainWindow : Window
             RestoreWindow();
     }
 
+    /// <summary>The uninstaller asked Mura to close: no questions, downloads are canceled.</summary>
+    internal void Quit()
+    {
+        quietMode = true;
+        Close();
+    }
+
     private void RestoreWindow()
     {
         quietMode = false;

@@ -16,6 +16,13 @@ public partial class App : Application
         DispatcherUnhandledException += OnUnhandledException;
         AppDomain.CurrentDomain.UnhandledException += (_, error) => ErrorLog.Write(error.ExceptionObject);
 
+        if (LaunchArgs.IsQuit(e.Args))
+        {
+            SingleInstance.QuitRunning();
+            Shutdown();
+            return;
+        }
+
         // Software rendering: the window is simple, and Direct3D would load the
         // graphics driver (~45 MB with NVIDIA) and keep a render thread busier.
         RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
@@ -29,7 +36,13 @@ public partial class App : Application
 
         var launch = LaunchArgs.Parse(e.Args);
         var window = new MainWindow(launch);
-        instance.Listen(args => Dispatcher.BeginInvoke(() => window.HandleLaunch(LaunchArgs.Parse(args), fromOtherInstance: true)));
+        instance.Listen(args => Dispatcher.BeginInvoke(() =>
+        {
+            if (LaunchArgs.IsQuit(args))
+                window.Quit();
+            else
+                window.HandleLaunch(LaunchArgs.Parse(args), fromOtherInstance: true);
+        }));
         window.Show();
     }
 

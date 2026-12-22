@@ -5,6 +5,12 @@ namespace Mura_Converter;
 /// <summary>Command line passed to Mura (also used by the Explorer context menu).</summary>
 internal sealed record LaunchArgs(string? Url, MediaKind? Kind, bool FromClipboard, string? Folder)
 {
+    /// <summary>Sent by the uninstaller: closes the running Mura, and never opens one.</summary>
+    public const string Quit = "--quit";
+
+    public static bool IsQuit(IReadOnlyList<string> args) =>
+        args.Count == 1 && args[0].Trim().Equals(Quit, StringComparison.OrdinalIgnoreCase);
+
     // Accepted: [mp3|mp4] [url] [--clipboard] [--dir <folder>]
     public static LaunchArgs Parse(IReadOnlyList<string> args)
     {

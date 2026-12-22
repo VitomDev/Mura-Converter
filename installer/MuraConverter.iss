@@ -55,11 +55,64 @@ Name: "{userdesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopico
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
-; Silent upgrades (e.g. from Vitool Box) start Mura again.
-Filename: "{app}\{#AppExe}"; Flags: nowait; Check: WizardSilent
+; Silent upgrades bring back a Mura that was open.
+Filename: "{app}\{#AppExe}"; Flags: nowait; Check: WizardSilent and WasRunning
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\tools"
 ; Settings and leftover partial downloads.
 Type: filesandordirs; Name: "{userappdata}\MuraConverter"
 Type: filesandordirs; Name: "{localappdata}\Temp\MuraConverter"
+
+[Code]
+var
+  MuraWasRunning: Boolean;
+
+// Mura holds "MuraConverter.Running" while it is open. Up to 2.4.0 it only had a
+// mutex with the user's name.
+function MuraIsRunning: Boolean;
+var
+  User: String;
+begin
+  User := GetUserNameString;
+  StringChangeEx(User, ',', '\,', True);
+  Result := CheckForMutexes('MuraConverter.Running,MuraConverter-' + User);
+end;
+
+function WasRunning: Boolean;
+begin
+  Result := MuraWasRunning;
+end;
+
+// Asked before Setup closes Mura to replace its files (CloseApplications).
+function InitializeSetup: Boolean;
+begin
+  MuraWasRunning := MuraIsRunning;
+  Result := True;
+end;
+
+// "--quit" asks the open Mura to close; its downloads are canceled.
+procedure CloseRunningMura;
+var
+  Code, Attempts: Integer;
+begin
+  if not MuraIsRunning then Exit;
+  if not Exec(ExpandConstant('{app}\{#AppExe}'), '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code) then Exit;
+  Attempts := 0;
+  while MuraIsRunning and (Attempts < 100) do
+  begin
+    Sleep(100);
+    Attempts := Attempts + 1;
+  end;
+  // Give the process a moment to exit after its mutex is gone.
+  Sleep(500);
+end;
+
+function InitializeUninstall: Boolean;
+begin
+  CloseRunningMura;
+  Result := True;
+  while Result and MuraIsRunning do
+    Result := SuppressibleMsgBox('Mura Converter is still open. Close it and try again.',
+      mbError, MB_RETRYCANCEL, IDCANCEL) = IDRETRY;
+end;
