@@ -55,18 +55,17 @@ Name: "{userdesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopico
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
-; Silent upgrades bring back a Mura that was open.
-Filename: "{app}\{#AppExe}"; Flags: nowait; Check: WizardSilent and WasRunning
+; Silent installs (e.g. from Vitool Box) open Mura too; silent upgrades only if it was open.
+Filename: "{app}\{#AppExe}"; Flags: nowait; Check: WizardSilent and (IsFirstInstall or WasRunning)
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\tools"
-; Settings and leftover partial downloads.
+; Settings. Leftover partial downloads are deleted below.
 Type: filesandordirs; Name: "{userappdata}\MuraConverter"
-Type: filesandordirs; Name: "{localappdata}\Temp\MuraConverter"
 
 [Code]
 var
-  MuraWasRunning: Boolean;
+  MuraWasRunning, MuraWasInstalled: Boolean;
 
 // Mura holds "MuraConverter.Running" while it is open. Up to 2.4.0 it only had a
 // mutex with the user's name.
@@ -84,10 +83,16 @@ begin
   Result := MuraWasRunning;
 end;
 
+function IsFirstInstall: Boolean;
+begin
+  Result := not MuraWasInstalled;
+end;
+
 // Asked before Setup closes Mura to replace its files (CloseApplications).
 function InitializeSetup: Boolean;
 begin
   MuraWasRunning := MuraIsRunning;
+  MuraWasInstalled := RegKeyExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{6E0B9C1A-3F7D-4C55-9A0E-4D2B7C1E8F21}_is1');
   Result := True;
 end;
 
@@ -115,4 +120,43 @@ begin
   while Result and MuraIsRunning do
     Result := SuppressibleMsgBox('Mura Converter is still open. Close it and try again.',
       mbError, MB_RETRYCANCEL, IDCANCEL) = IDRETRY;
+end;
+
+// Leftover partial downloads go, but not finished ones that could not be moved
+// to their folder (each of those has an undelivered.json next to it).
+procedure DeletePartialDownloads;
+var
+  Dir: String;
+  Found: TFindRec;
+  Pending: Boolean;
+begin
+  Dir := ExpandConstant('{localappdata}\Temp\MuraConverter');
+  Pending := False;
+  if FindFirst(Dir + '\*', Found) then
+  try
+    repeat
+      if (Found.Name <> '.') and (Found.Name <> '..') then
+      begin
+        if Found.Attributes and FILE_ATTRIBUTE_DIRECTORY = 0 then
+          DeleteFile(Dir + '\' + Found.Name)
+        else if FileExists(Dir + '\' + Found.Name + '\undelivered.json') then
+          Pending := True
+        else
+          DelTree(Dir + '\' + Found.Name, True, True, True);
+      end;
+    until not FindNext(Found);
+  finally
+    FindClose(Found);
+  end;
+  if Pending then
+    SuppressibleMsgBox('Some finished downloads never reached their folder. They are still in:' + #13#10 + Dir,
+      mbInformation, MB_OK, IDOK)
+  else
+    RemoveDir(Dir);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    DeletePartialDownloads;
 end;
