@@ -13,9 +13,14 @@ internal sealed class PlaylistPlan
     // Lists inside lists: the tabs of a channel, or a page with playlists.
     private const int MaxDepth = 3;
     private const int MaxNewLists = 10;
+    // Each one takes a run of yt-dlp. The lists that are left over are downloaded without looking inside.
+    private const int MaxLists = 40;
+    private const int ListsAtOnce = 4;
 
     private readonly SavedItems saved;
     private readonly Func<string, Task<JsonObject?>> read;
+    private readonly SemaphoreSlim reading = new(ListsAtOnce);
+    private int listsLeft = MaxLists;
     private readonly HashSet<(string?, string?)> lists = new();
     private readonly Dictionary<string, (string? List, string? Title, int Index)> places = new();
 
@@ -83,6 +88,7 @@ internal sealed class PlaylistPlan
         // Knowing the tabs of a channel lets each video be delivered as it comes.
         var tabs = entries.Count(e => Text(e, "ie_key") == "YoutubeTab");
 
+        var inside = new List<(int Index, string Url, Task<JsonObject?> List)>();
         for (var i = 0; i < entries.Count; i++)
         {
             var entry = entries[i];
@@ -99,22 +105,43 @@ internal sealed class PlaylistPlan
             }
 
             places.TryAdd(url, (id, title, i + 1));
-            if (depth < MaxDepth && (saved.IsList(url) || tabs <= MaxNewLists && Text(entry, "ie_key") == "YoutubeTab") &&
-                     await read(url) is { } inner && Text(inner, "_type") == "playlist" && AreLinks(inner))
+            if (depth < MaxDepth && listsLeft > 0 && (saved.IsList(url) || tabs <= MaxNewLists && Text(entry, "ie_key") == "YoutubeTab"))
             {
-                await AddAsync(inner, depth + 1);
-                if (inner["entries"] is JsonArray { Count: > 0 } left && left.All(e => e == null))
-                {
-                    // It is not in yt-dlp's list any more, so its own empty places do not count.
-                    Removed -= left.Count - 1;
-                    entries[i] = null;
-                }
-                else
-                {
-                    entries[i] = inner;
-                }
-                places.Remove(url);
+                listsLeft--;
+                inside.Add((i, url, ReadInTurnAsync(url)));
             }
+        }
+
+        await Task.WhenAll(inside.Select(l => l.List));
+        foreach (var (index, url, task) in inside)
+        {
+            if (await task is not { } inner || Text(inner, "_type") != "playlist" || !AreLinks(inner))
+                continue;
+            await AddAsync(inner, depth + 1);
+            if (inner["entries"] is JsonArray { Count: > 0 } left && left.All(e => e == null))
+            {
+                // It is not in yt-dlp's list any more, so its own empty places do not count.
+                Removed -= left.Count - 1;
+                entries[index] = null;
+            }
+            else
+            {
+                entries[index] = inner;
+            }
+            places.Remove(url);
+        }
+    }
+
+    private async Task<JsonObject?> ReadInTurnAsync(string url)
+    {
+        await reading.WaitAsync();
+        try
+        {
+            return await read(url);
+        }
+        finally
+        {
+            reading.Release();
         }
     }
 }
