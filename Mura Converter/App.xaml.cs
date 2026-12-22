@@ -47,6 +47,12 @@ public partial class App : Application
         window.Show();
     }
 
+    protected override void OnSessionEnding(SessionEndingCancelEventArgs e)
+    {
+        (MainWindow as MainWindow)?.EndSession();
+        base.OnSessionEnding(e);
+    }
+
     /// <summary>Mura stays open so that the other downloads can go on, but never hides that something failed.</summary>
     private void OnUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
     {

@@ -52,6 +52,7 @@ public partial class MainWindow : Window
     private readonly CancellationTokenSource closing = new();
     private bool processing;
     private bool quietMode;
+    private bool endingSession;
     private bool loadingUi = true;
     private string? lastClipboardUrl;
     private CancellationTokenSource? previewCts;
@@ -148,6 +149,13 @@ public partial class MainWindow : Window
     {
         quietMode = true;
         Close();
+    }
+
+    /// <summary>Windows is shutting down: it does not wait, so everything stops now and nothing is asked.</summary>
+    internal void EndSession()
+    {
+        endingSession = true;
+        StopEverything();
     }
 
     private void StopEverything()
@@ -1327,7 +1335,7 @@ public partial class MainWindow : Window
     private void Window_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
         var active = queue.Count(i => i.IsActive);
-        if (active > 0 && !quietMode &&
+        if (active > 0 && !quietMode && !endingSession &&
             MessageBox.Show(this, $"{active} download(s) in progress or queued. Close and cancel them?",
                 "Mura Converter", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
         {
@@ -1340,7 +1348,7 @@ public partial class MainWindow : Window
         // only gets its final name when it is whole, and the next session delivers what is pending.
         try
         {
-            Task.WaitAll(new[] { runningDownload, recoveryWork }.OfType<Task>().ToArray(), 3000);
+            Task.WaitAll(new[] { runningDownload, recoveryWork }.OfType<Task>().ToArray(), endingSession ? 1500 : 3000);
         }
         catch (AggregateException)
         {
