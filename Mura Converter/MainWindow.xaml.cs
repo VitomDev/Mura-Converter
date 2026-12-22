@@ -275,16 +275,7 @@ public partial class MainWindow : Window
                 PlaylistOption.Visibility = Visibility.Visible;
             }
 
-            if (info.ThumbnailUrl != null)
-            {
-                var image = new BitmapImage();
-                image.BeginInit();
-                image.UriSource = new Uri(info.ThumbnailUrl);
-                image.DecodePixelWidth = 192;
-                image.CacheOption = BitmapCacheOption.OnLoad;
-                image.EndInit();
-                PreviewImage.Source = image;
-            }
+            ShowThumbnail(info.ThumbnailUrl);
         }
         catch (OperationCanceledException)
         {
@@ -296,6 +287,28 @@ public partial class MainWindow : Window
             PreviewTitle.Text = "Could not read the link";
             PreviewMeta.Text = YtDlpService.FriendlyError(ex.Message);
             PreviewMeta.ToolTip = FirstLine(ex.Message);
+        }
+    }
+
+    private void ShowThumbnail(string? url)
+    {
+        // The site chooses this address: only the web, never a file or a network share.
+        if (!YtDlpService.LooksLikeUrl(url))
+            return;
+
+        try
+        {
+            var image = new BitmapImage();
+            image.BeginInit();
+            image.UriSource = new Uri(url!);
+            image.DecodePixelWidth = 192;
+            image.CacheOption = BitmapCacheOption.OnLoad;
+            image.EndInit();
+            PreviewImage.Source = image;
+        }
+        catch
+        {
+            // The link works without its thumbnail.
         }
     }
 
