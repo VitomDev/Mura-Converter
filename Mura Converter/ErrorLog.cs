@@ -7,7 +7,7 @@ internal static class ErrorLog
 {
     private const long MaxSize = 256 * 1024;
 
-    private static readonly string LogPath = Path.Combine(AppSettings.SettingsDir, "error.log");
+    internal static string LogPath = Path.Combine(AppSettings.SettingsDir, "error.log");
 
     /// <summary>Returns the path of the log, or null if it could not be written.</summary>
     public static string? Write(object error) => Write(error, LogPath);

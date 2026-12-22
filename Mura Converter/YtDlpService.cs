@@ -383,13 +383,54 @@ internal static class YtDlpService
             return null;
         try
         {
-            using var doc = JsonDocument.Parse(line[tag.Length..]);
+            using var doc = JsonDocument.Parse(RepairText(line[tag.Length..]));
             return doc.RootElement.ValueKind == JsonValueKind.Object ? doc.RootElement.Clone() : null;
         }
         catch (JsonException)
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// Replaces the halves of a broken emoji ("\\ud83d" alone, as in a title cut by its site) with U+FFFD:
+    /// JsonElement.GetString throws on them.
+    /// </summary>
+    internal static string RepairText(string json)
+    {
+        if (!json.Contains("\\u", StringComparison.Ordinal))
+            return json;
+
+        static int Code(string text, int at) =>
+            at + 6 <= text.Length && text[at] == '\\' && text[at + 1] == 'u' &&
+            int.TryParse(text.AsSpan(at + 2, 4), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var code) ? code : -1;
+
+        var result = new StringBuilder(json.Length);
+        for (var i = 0; i < json.Length;)
+        {
+            if (json[i] != '\\')
+            {
+                result.Append(json[i++]);
+                continue;
+            }
+            var length = Code(json, i) switch
+            {
+                >= 0xD800 and <= 0xDBFF when Code(json, i + 6) is >= 0xDC00 and <= 0xDFFF => 12,
+                >= 0xD800 and <= 0xDFFF => 0,
+                >= 0 => 6,
+                _ => 2,
+            };
+            if (length == 0)
+            {
+                result.Append("\\ufffd");
+                i += 6;
+                continue;
+            }
+            length = Math.Min(length, json.Length - i);
+            result.Append(json, i, length);
+            i += length;
+        }
+        return result.ToString();
     }
 
     internal static bool IsInside(string path, string folder)
@@ -545,7 +586,7 @@ internal static class YtDlpService
         var headers = new Dictionary<string, string>();
         try
         {
-            using var doc = JsonDocument.Parse(lines[2]);
+            using var doc = JsonDocument.Parse(RepairText(lines[2]));
             foreach (var header in doc.RootElement.EnumerateObject())
                 if (header.Value.ValueKind == JsonValueKind.String)
                     headers[header.Name] = header.Value.GetString()!;
@@ -834,7 +875,7 @@ internal static class YtDlpService
         if (exit != 0 || json.Length == 0)
             throw new InvalidOperationException(errors.ToString().Replace("ERROR:", "").Trim());
 
-        using var doc = JsonDocument.Parse(json.ToString());
+        using var doc = JsonDocument.Parse(RepairText(json.ToString()));
         return doc.RootElement.Clone();
     }
 
@@ -899,6 +940,23 @@ internal static class YtDlpService
             throw new FileNotFoundException("yt-dlp.exe was not found. Reinstall Mura Converter.", YtDlpPath);
     }
 
+    internal static void Guard(Action<string> handle, string? line, Action<string>? onFailure)
+    {
+        if (line == null)
+            return;
+        try
+        {
+            handle(line);
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.Write(ex);
+            // It counts as an error of the download, so it is not passed over in silence.
+            if (onFailure != null)
+                Guard(onFailure, "ERROR: " + ex.Message, null);
+        }
+    }
+
     private static async Task<int> RunAsync(
         IEnumerable<string> arguments,
         Action<string> onOutput,
@@ -926,8 +984,9 @@ internal static class YtDlpService
             startInfo.ArgumentList.Add(argument);
 
         using var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
-        process.OutputDataReceived += (_, e) => { if (e.Data != null) onOutput(e.Data); };
-        process.ErrorDataReceived += (_, e) => { if (e.Data != null) onError(e.Data); };
+        // An exception here would end Mura: there is nobody above to catch it.
+        process.OutputDataReceived += (_, e) => Guard(onOutput, e.Data, onError);
+        process.ErrorDataReceived += (_, e) => Guard(onError, e.Data, null);
 
         process.Start();
         process.BeginOutputReadLine();
