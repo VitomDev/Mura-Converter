@@ -495,8 +495,9 @@ internal static class YtDlpService
         {
             args.AddRange(new[]
             {
-                // --embed-subs fetches the subtitles itself and deletes the files afterwards;
-                // adding --write-subs would leave .vtt files next to the video.
+                // The site's own subtitles and, for languages without them, the automatic ones.
+                // The .vtt files stay in the private folder, and are deleted with it.
+                "--write-subs",
                 "--write-auto-subs",
                 "--sub-langs", SubtitleLanguages(CultureInfo.CurrentUICulture),
                 "--embed-subs",
