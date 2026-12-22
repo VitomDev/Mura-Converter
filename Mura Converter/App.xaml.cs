@@ -20,7 +20,7 @@ public partial class App : Application
         // graphics driver (~45 MB with NVIDIA) and keep a render thread busier.
         RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
 
-        instance = SingleInstance.TryAcquire(e.Args);
+        instance = SingleInstance.TryAcquire(LaunchArgs.WithFullFolder(e.Args));
         if (instance == null)
         {
             Shutdown();
