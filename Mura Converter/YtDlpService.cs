@@ -508,7 +508,7 @@ internal static class YtDlpService
             "--print", "after_video:" + tag + EndLine,
             // What DownloadSession goes by.
             "--print-to-file", "before_dl:" + DownloadSession.StartMark + "%(.{filename,id,extractor_key,title,original_url,playlist_title,playlist_id,playlist_index})j", DownloadSession.LogName,
-            "--print-to-file", "after_move:" + DownloadSession.FileMark + "%(.{filepath,id,extractor_key,title,original_url,playlist_title,playlist_id,playlist_index})j", DownloadSession.LogName,
+            "--print-to-file", "after_move:" + DownloadSession.FileMark + "%(.{filepath,id,extractor_key,title,original_url,playlist_title,playlist_id,playlist_index,playlist_webpage_url})j", DownloadSession.LogName,
             "--print-to-file", "playlist:" + DownloadSession.ListMark + "%(.{_type,id,extractor_key,title,original_url,playlist_count,requested_entries})j\t%(entries.:.{_type,id})j", DownloadSession.LogName,
             "--embed-metadata",
         };

@@ -35,7 +35,7 @@ internal sealed class DownloadSession
     internal sealed record LoggedFile(string Path, string? Folder, string Name);
 
     /// <summary>A file of this run. ListId and ListTitle are those of the list it came in, if any.</summary>
-    private sealed record Item(string Path, string? Title, string? Id, string? Site, string? Url, string? ListId, string? ListTitle, int? Index);
+    private sealed record Item(string Path, string? Title, string? Id, string? Site, string? Url, string? ListId, string? ListTitle, int? Index, string? ListUrl);
 
     private readonly string staging;
     private readonly DownloadRequest request;
@@ -58,6 +58,7 @@ internal sealed class DownloadSession
     private readonly Dictionary<string, Item> unfinished = new();
     private readonly List<string> errors = new();
     private readonly List<KeptFile> kept = new();
+    private readonly HashSet<string> notedLists = new();
     private Delivery? waitingForCover;
     private string? lastPath;
     private string? title;
@@ -268,11 +269,13 @@ internal sealed class DownloadSession
             return null;
         string? Text(string name) => YtDlpService.GetString(info, name);
         return new Item(path, Text("title"), Text("id"), Text("extractor_key"), Text("original_url"),
-            Text("playlist_id"), Text("playlist_title"), YtDlpService.GetInt(info, "playlist_index"));
+            Text("playlist_id"), Text("playlist_title"), YtDlpService.GetInt(info, "playlist_index"), Text("playlist_webpage_url"));
     }
 
     private void OnFile(Item item)
     {
+        // Not only when the list ends: if this is canceled, its videos are recognized next time.
+        NoteList(item.ListUrl);
         if (!File.Exists(item.Path))
             AddError($"“{item.Title}” disappeared before it could be saved.");
         else if (item.ListId == null && item.ListTitle == null || plan?.IsPlaylist(item.ListId, item.ListTitle) == true)
@@ -330,7 +333,13 @@ internal sealed class DownloadSession
             links += linked;
             beyondLimit += Math.Max(all - MaxPostItems, 0);
         }
-        if (record != null && url != null && PlaceOf(url) != null)
+        NoteList(url);
+    }
+
+    /// <summary>Notes that an entry of the playlist is another list, so that next time Mura looks inside.</summary>
+    private void NoteList(string? url)
+    {
+        if (record != null && url != null && PlaceOf(url) != null && notedLists.Add(url))
             PlaylistRecord.AddList(record, url);
     }
 

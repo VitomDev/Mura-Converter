@@ -71,12 +71,12 @@ static void Log(string staging, string mark, object value, string more = "") =>
 static void Started(string staging, string file, string title, int? index, string? list) =>
     Log(staging, DownloadSession.StartMark, new { filename = Path.Combine(staging, file), title, playlist_title = list, playlist_id = list, playlist_index = index });
 
-static void WriteFile(string staging, string file, string title, int? index, string? list, string? url = null)
+static void WriteFile(string staging, string file, string title, int? index, string? list, string? url = null, string? listUrl = null)
 {
     Started(staging, file, title, index, list);
     var path = Path.Combine(staging, file);
     File.WriteAllText(path, title);
-    Log(staging, DownloadSession.FileMark, new { filepath = path, id = title, extractor_key = "Site", title, original_url = url, playlist_title = list, playlist_id = list, playlist_index = index });
+    Log(staging, DownloadSession.FileMark, new { filepath = path, id = title, extractor_key = "Site", title, original_url = url, playlist_title = list, playlist_id = list, playlist_index = index, playlist_webpage_url = listUrl });
 }
 
 static void WriteList(string staging, string type, string title, int count, string types = "[]", string? url = null) =>
@@ -978,6 +978,25 @@ Test("The plan of a playlist leaves empty places, and looks inside its lists", (
     Check(Plan(top.Replace("https://x/list", "https://x/b").Replace("https://x/done", "https://x/a"), saved) is { IsDone: false }, "more times than files");
     var all = Plan("""{"_type": "playlist", "id": "D", "title": "Done", "entries": [{"_type": "url", "url": "https://x/d"}, {"_type": "url", "url": "https://x/e"}]}""", saved);
     Check(all is { IsDone: true, Skipped: 2 } && all.SavedFile == "d.mp4", "nothing new");
+});
+
+Test("After canceling inside a list of a list, what was saved is recognized", () =>
+{
+    const string top = """{"_type": "playlist", "id": "Top", "title": "Top", "entries": [{"_type": "url", "url": "https://x/in"}]}""";
+    const string inner = """{"_type": "playlist", "id": "In", "title": "In", "entries": [{"_type": "url", "url": "https://x/a", "id": "A"}, {"_type": "url", "url": "https://x/b", "id": "B"}]}""";
+    foreach (var (listUrl, known) in new[] { ("https://x/in", true), ("https://x/other", false), (null, false) })
+    {
+        var (session, staging, output) = NewSession(Request(playlist: true), plan: Plan(top));
+        WriteFile(staging, "00001.mp4", "A", 1, "In", "https://x/a", listUrl);
+        session.Clean();
+        Equal(@"In\001 - A.mp4", string.Join('|', Files(output)), "saved");
+        var saved = PlaylistRecord.Read(PlaylistRecord.PathFor(Request(playlist: true) with { OutputFolder = output }), output);
+        Equal(known, saved.IsList("https://x/in"), "noted");
+        var again = Plan(top, saved, ("https://x/in", inner));
+        Check(again.Skipped == (known ? 1 : 0) && !again.IsDone, "only what is there is skipped");
+        if (known)
+            Check(again.List!["entries"]![0]!["entries"] is System.Text.Json.Nodes.JsonArray { Count: 2 } left && left[0] == null && left[1] != null, "the rest is downloaded");
+    }
 });
 
 Test("Many lists inside a list are read a few at once: all the saved ones, and new ones up to a limit", () =>
