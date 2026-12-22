@@ -22,7 +22,7 @@ I do **not endorse** or take **any responsibility** for how others use this tool
 - Video (MP4, MKV or WebM, up to 4K) or audio (MP3, M4A, Opus or lossless WAV)
 - Preview before downloading: thumbnail, title, channel and duration
 - Download queue: paste several links in a row and they download one after another
-- Whole playlists in one go, saved into their own numbered folder
+- Whole playlists in one go, saved into their own numbered folder; downloading one again only brings what is new
 - Trim: pick a section with a two-handle bar or type the times (e.g. 1:20 → 2:45), and see the frame at each end (and under the handle while you drag it); only that part is downloaded
 - Cover from video: for MP3 and M4A, pick any frame of the video as the cover instead of the thumbnail
 - Subtitles: embedded in the video, in your Windows language and English, when the video has them
@@ -57,7 +57,7 @@ Optional: installing [Deno](https://deno.com) (`winget install DenoLand.Deno`) l
 | --- | --- |
 | Download | Copy a link (it pastes itself when Mura gets focus), choose **Video** or **Audio**, then **Download** or `Enter` |
 | Several links | Keep pasting and downloading: each one joins the queue and they download one after another |
-| A whole playlist | Paste a playlist link and tick **Download the whole playlist** |
+| A whole playlist | Paste a playlist link and tick **Download the whole playlist** (**Download all its videos** for channels and pages with several videos) |
 | Only a part | Tick **Trim**, drag the two handles or type the times (`1:20`, `1:02:30`); the frames above show where each end falls, and the bubble shows the frame under the handle as you drag. Arrow keys nudge the selected handle by 1 s (`Shift`: 10 s) |
 | Subtitles | Tick **Subtitles** (video only). Trimmed clips are saved without them |
 | Choose the cover | In **Audio** with MP3 or M4A, tick **Cover from video** and drag the handle to the frame you want |
@@ -69,7 +69,9 @@ Optional: installing [Deno](https://deno.com) (`winget install DenoLand.Deno`) l
 
 From a terminal: `MuraConverter.exe mp3 <link>` or `MuraConverter.exe mp4 <link>` downloads straight away without opening the window; `--clipboard` takes the copied link and `--dir <folder>` picks where it goes.
 
-Trimmed files carry the range in their name, e.g. *(trim 1m20s-2m45s)*. Playlists go into a folder named after the playlist, numbered in order. A file that already exists is never replaced: the new one gets a number, *Title (2)*.
+Trimmed files carry the range in their name, e.g. *(trim 1m20s-2m45s)*. Playlists go into a folder named after the playlist, numbered in order. A file that already exists is never replaced: the new one gets a number, *Title (2)*. A repeated playlist, with the same options and folder, skips the items whose file is still there as Mura saved it.
+
+If the download folder is not available when a download ends, or Mura is closed while saving it, the finished file is kept and Mura saves it the next time it opens.
 
 The frames for trimming and for the cover are read straight from a small stream of the video, a few kilobytes each: nothing is downloaded until you click **Download**.
 

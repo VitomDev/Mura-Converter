@@ -56,8 +56,36 @@ internal sealed record MediaInfo(
     PreviewStream? CoverStream = null,
     bool OnlyPlaylist = false);
 
-/// <summary>What a download left: the last file, and for playlists how many items of the total were saved.</summary>
-internal sealed record DownloadResult(string Path, int Saved, int Total, IReadOnlyList<string> Errors);
+/// <summary>A finished file that could not be moved to the output folder, and why.</summary>
+internal sealed record KeptFile(string Path, string Error);
+
+/// <summary>
+/// What a download left. Total does not count the items that were skipped because they were already there.
+/// Note is something the user should know, such as what was left out.
+/// </summary>
+internal sealed record DownloadResult(string Path, int Saved, int Total, IReadOnlyList<string> Errors,
+    int Skipped = 0, string? Note = null, KeptFile? Kept = null)
+{
+    /// <summary>A single file that was saved is complete even if yt-dlp complained about something.</summary>
+    public bool IsComplete(bool wholePlaylist) =>
+        Saved >= Total && Note == null && Kept == null && !(wholePlaylist && Errors.Count > 0);
+
+    public string Status(bool wholePlaylist)
+    {
+        var status = Kept != null && Saved == 0 ? "Could not save it"
+            : Saved < Total ? $"Saved {Saved} of {Total}"
+            : !IsComplete(wholePlaylist) ? Saved == 0 ? "Some items failed" : $"Saved {Saved}, with errors"
+            : Saved == 0 ? "✓ Nothing new"
+            : "✓ Done";
+        return Skipped > 0 ? $"{status} · {Skipped} already there" : status;
+    }
+
+    public string? Detail(bool wholePlaylist) =>
+        Kept != null ? $"{YtDlpService.FriendlyError(Kept.Error)} The file is safe in {Kept.Path}. Mura will try again the next time it opens."
+        : Note ?? (!IsComplete(wholePlaylist) ? Errors.Count > 0 ? YtDlpService.FriendlyError(Errors[0]) : null
+        : wholePlaylist ? System.IO.Path.GetDirectoryName(Path)
+        : System.IO.Path.GetFileName(Path));
+}
 
 /// <summary>A low-resolution stream of a video, used to grab single frames for the trim preview.</summary>
 internal sealed record PreviewStream(string Url, IReadOnlyDictionary<string, string> Headers);
@@ -133,9 +161,19 @@ internal sealed class QueueItem : INotifyPropertyChanged
         State = QueueState.Pending;
     }
 
+    public void Fail(string detail, string error)
+    {
+        IsIndeterminate = false;
+        Percent = 0;
+        Status = "Error";
+        Detail = detail;
+        Error = error;
+        State = QueueState.Failed;
+    }
+
     public bool IsActive => state is QueueState.Pending or QueueState.Running;
     public bool IsFinished => !IsActive;
-    public bool CanShowFile => state == QueueState.Done && filePath != null;
+    public bool CanShowFile => IsFinished && filePath != null;
     public bool CanRetry => state is QueueState.Failed or QueueState.Canceled;
 
     public event PropertyChangedEventHandler? PropertyChanged;
