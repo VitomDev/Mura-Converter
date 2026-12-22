@@ -314,6 +314,13 @@ internal sealed class DownloadSession
             return;
         }
 
+        if (NeedsWholeShow)
+        {
+            // The second pass brings them again, with the show.
+            deliveries.Forget(items.Select(i => i.Path));
+            return;
+        }
+
         foreach (var item in items)
             Finish(item);
         // The lists inside this one count their own entries.

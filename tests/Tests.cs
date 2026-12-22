@@ -486,6 +486,18 @@ Test("A post delivers each of its videos", () =>
     Check(!Directory.Exists(staging), "private folder deleted");
 });
 
+Test("A post with a video and a linked show leaves everything to the second pass", () =>
+{
+    var (session, staging, output) = NewSession(Request());
+    Finished(session, staging, "00001.mp4", "Own", 1, 2, "Post");
+    ListEnd(session, staging, "multi_video", "Show", 2, """[{"_type": "url"}, {"_type": "url"}]""");
+    ListEnd(session, staging, "playlist", "Post", 2, """[{"_type": "video"}, {"_type": "multi_video"}]""");
+    session.ReadToEnd();
+    Check(session.NeedsWholeShow, "second pass");
+    session.Clean();
+    Check(Files(output).Length == 0 && !Directory.Exists(staging), "nothing saved in the first one, nothing left for later");
+});
+
 Test("What yt-dlp writes down is delivered even if Mura reads it at the end", () =>
 {
     var (session, staging, output) = NewSession(Request());
