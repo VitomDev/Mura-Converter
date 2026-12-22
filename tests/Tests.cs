@@ -27,6 +27,25 @@ static DownloadRequest Request(
     TimeSpan? end = null) =>
     new("https://www.youtube.com/watch?v=abc", kind, audio, video, quality, playlist, start, end, @"C:\Downloads\Mura");
 
+static List<string> Args(DownloadRequest request) => YtDlpService.BuildDownloadArgs(request, @"C:\Temp\job");
+
+// A folder of its own for the tests that write files, deleted at the end.
+var scratch = Path.Combine(Path.GetTempPath(), "MuraTests-" + Guid.NewGuid().ToString("N"));
+string NewFile(string folder, string name, string text)
+{
+    var path = Path.Combine(scratch, folder, name);
+    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+    File.WriteAllText(path, text);
+    return path;
+}
+
+static MediaInfo Info(string? video, string? playlist)
+{
+    static System.Text.Json.JsonElement? Read(string? json) =>
+        json == null ? null : System.Text.Json.JsonDocument.Parse(json).RootElement;
+    return YtDlpService.ReadInfo(Read(video), Read(playlist));
+}
+
 static string? After(List<string> args, string option)
 {
     var i = args.IndexOf(option);
@@ -49,6 +68,8 @@ Test("TryParseTime treats empty as no value and rejects garbage", () =>
     Check(YtDlpService.TryParseTime(null, out var none) && none == null, "null");
     Check(!YtDlpService.TryParseTime("abc", out _), "letters");
     Check(!YtDlpService.TryParseTime("1:-5", out _), "negative");
+    foreach (var text in new[] { "NaN", "Infinity", "1:NaN", "1e999", "1e300", "99999999999999999999", "99999999:00:00" })
+        Check(!YtDlpService.TryParseTime(text, out var value) && value == null, text);
 });
 
 Test("FormatDuration switches to hours past one hour", () =>
@@ -56,6 +77,9 @@ Test("FormatDuration switches to hours past one hour", () =>
     Equal("0:00", YtDlpService.FormatDuration(TimeSpan.Zero), "zero");
     Equal("2:45", YtDlpService.FormatDuration(TimeSpan.FromSeconds(165)), "minutes");
     Equal("1:02:03", YtDlpService.FormatDuration(new TimeSpan(1, 2, 3)), "hours");
+    foreach (var time in new[] { new TimeSpan(1, 1, 2, 3), new TimeSpan(5, 0, 0, 0), new TimeSpan(100, 23, 59, 59) })
+        Check(YtDlpService.TryParseTime(YtDlpService.FormatDuration(time), out var back) && back == time, $"{time} there and back");
+    Equal("25:02:03", YtDlpService.FormatDuration(new TimeSpan(1, 1, 2, 3)), "more than a day");
 });
 
 // ---------- Links ----------
@@ -110,11 +134,77 @@ Test("LaunchArgs: a link alone opens the window, with mp3/mp4 it downloads", () 
     Check(!LaunchArgs.Parse(Array.Empty<string>()).IsQuickDownload, "no args");
 });
 
+Test("LaunchArgs makes --dir a full path", () =>
+{
+    var current = Path.TrimEndingDirectorySeparator(Environment.CurrentDirectory);
+    Equal(Path.Combine(current, "Music"), LaunchArgs.Parse(new[] { "--dir", "Music" }).Folder, "relative");
+    Equal(Path.GetFullPath(current[..2]), LaunchArgs.Parse(new[] { "--dir", current[..2] }).Folder, "drive letter: its current folder");
+    Equal(@"C:\", LaunchArgs.Parse(new[] { "--clipboard", "--dir", "C:\"" }).Folder, "Explorer on the root of a drive");
+    Equal((string?)null, LaunchArgs.Parse(new[] { "--dir", "" }).Folder, "empty");
+
+    var forwarded = LaunchArgs.WithFullFolder(new[] { "mp3", "https://youtu.be/x", "--dir", "Music" });
+    Check(forwarded.SequenceEqual(new[] { "mp3", "https://youtu.be/x", "--dir", Path.Combine(current, "Music") }), "forwarded");
+    Check(LaunchArgs.WithFullFolder(new[] { "--dir" }).SequenceEqual(new[] { "--dir" }), "nothing after --dir");
+});
+
+Test("LaunchArgs knows the uninstaller's --quit", () =>
+{
+    Check(LaunchArgs.IsQuit(new[] { "--quit" }), "quit");
+    Check(!LaunchArgs.IsQuit(new[] { "--quit", "mp3" }) && !LaunchArgs.IsQuit(Array.Empty<string>()), "anything else");
+});
+
+// ---------- Settings ----------
+
+Test("Settings are saved whole and read back", () =>
+{
+    var path = Path.Combine(scratch, "settings", "settings.json");
+    var settings = AppSettings.Load(path);
+    settings.OutputFolder = @"D:\Music";
+    settings.Save();
+    Equal(@"D:\Music", AppSettings.Load(path).OutputFolder, "folder");
+    Equal(1, Directory.GetFiles(Path.GetDirectoryName(path)!).Length, "no temporary file left");
+
+    NewFile("settings", "settings.json", """{"OutputFolder":"D:\\Old","Kind":1,"AudioBitrate":192}""");
+    var old = AppSettings.Load(path);
+    Check(old.OutputFolder == @"D:\Old" && old.Kind == MediaKind.Audio && old.AudioBitrate == 192, "settings of earlier versions");
+});
+
+Test("Settings that can't be opened are not replaced with defaults", () =>
+{
+    var path = NewFile("locked", "settings.json", """{"OutputFolder":"D:\\Mine"}""");
+    AppSettings settings;
+    using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+        settings = AppSettings.Load(path);
+    settings.Save();
+    Equal(@"D:\Mine", AppSettings.Load(path).OutputFolder, "still there");
+});
+
+Test("Corrupt settings are kept aside and new ones can be saved", () =>
+{
+    var path = NewFile("corrupt", "settings.json", "{\"OutputFolder\":\"D:");
+    var settings = AppSettings.Load(path);
+    settings.AudioBitrate = 128;
+    settings.Save();
+    Equal(128, AppSettings.Load(path).AudioBitrate, "saved");
+    Equal("{\"OutputFolder\":\"D:", File.ReadAllText(path + ".bad"), "copy");
+});
+
+Test("The error log grows and starts over when too big", () =>
+{
+    var path = Path.Combine(scratch, "log", "error.log");
+    Equal(path, ErrorLog.Write("first", path), "path");
+    ErrorLog.Write("second", path);
+    Check(File.ReadAllText(path) is var text && text.Contains("first") && text.Contains("second"), "both");
+    File.WriteAllText(path, new string('x', 300 * 1024));
+    ErrorLog.Write("third", path);
+    Check(new FileInfo(path).Length < 1024, "started over");
+});
+
 // ---------- yt-dlp arguments ----------
 
 Test("Download args end with the link after --", () =>
 {
-    var args = YtDlpService.BuildDownloadArgs(Request() with { Url = "  https://youtu.be/-x  " });
+    var args = Args(Request() with { Url = "  https://youtu.be/-x  " });
     Equal("--", args[^2], "separator");
     Equal("https://youtu.be/-x", args[^1], "trimmed link");
     Equal("--no-playlist", args[0], "single video");
@@ -122,7 +212,7 @@ Test("Download args end with the link after --", () =>
 
 Test("MP4 prefers H.264 + AAC under the height cap", () =>
 {
-    var args = YtDlpService.BuildDownloadArgs(Request(quality: 720));
+    var args = Args(Request(quality: 720));
     Equal("res:720,vcodec:h264,acodec:aac", After(args, "--format-sort"), "sort");
     Equal("mp4", After(args, "--merge-output-format"), "container");
     Equal("mp4", After(args, "--remux-video"), "remux");
@@ -130,7 +220,7 @@ Test("MP4 prefers H.264 + AAC under the height cap", () =>
 
 Test("WebM falls back to MKV and is never remuxed; best quality has no cap", () =>
 {
-    var args = YtDlpService.BuildDownloadArgs(Request(video: VideoFormat.Webm, quality: 0));
+    var args = Args(Request(video: VideoFormat.Webm, quality: 0));
     Equal("vext:webm,aext:webm", After(args, "--format-sort"), "sort");
     Equal("webm/mkv", After(args, "--merge-output-format"), "container");
     Check(!args.Contains("--remux-video"), "no remux");
@@ -138,7 +228,7 @@ Test("WebM falls back to MKV and is never remuxed; best quality has no cap", () 
 
 Test("Audio extracts with the chosen bitrate and embeds the cover", () =>
 {
-    var args = YtDlpService.BuildDownloadArgs(Request(MediaKind.Audio, AudioFormat.Opus, quality: 192));
+    var args = Args(Request(MediaKind.Audio, AudioFormat.Opus, quality: 192));
     Check(args.Contains("--extract-audio"), "extract");
     Equal("opus", After(args, "--audio-format"), "codec");
     Equal("192K", After(args, "--audio-quality"), "bitrate");
@@ -148,7 +238,7 @@ Test("Audio extracts with the chosen bitrate and embeds the cover", () =>
 
 Test("WAV has no bitrate and no cover", () =>
 {
-    var args = YtDlpService.BuildDownloadArgs(Request(MediaKind.Audio, AudioFormat.Wav));
+    var args = Args(Request(MediaKind.Audio, AudioFormat.Wav));
     Equal("wav", After(args, "--audio-format"), "codec");
     Check(!args.Contains("--audio-quality"), "no bitrate");
     Check(!args.Contains("--embed-thumbnail"), "no cover");
@@ -156,23 +246,146 @@ Test("WAV has no bitrate and no cover", () =>
 
 Test("Trim downloads only the section and marks the file name", () =>
 {
-    var video = YtDlpService.BuildDownloadArgs(Request(start: TimeSpan.FromSeconds(80), end: TimeSpan.FromSeconds(165.5)));
+    var video = Args(Request(start: TimeSpan.FromSeconds(80), end: TimeSpan.FromSeconds(165.5)));
     Equal("*80-165.5", After(video, "--download-sections"), "section");
     Check(video.Contains("--force-keyframes-at-cuts"), "exact cuts for video");
-    Check(After(video, "--output")!.Contains("(trim)"), "file name");
 
-    var open = YtDlpService.BuildDownloadArgs(Request(MediaKind.Audio, start: TimeSpan.FromSeconds(30)));
+    var open = Args(Request(MediaKind.Audio, start: TimeSpan.FromSeconds(30)));
     Equal("*30-inf", After(open, "--download-sections"), "open end");
     Check(!open.Contains("--force-keyframes-at-cuts"), "audio needs no keyframes");
 
-    Check(!YtDlpService.BuildDownloadArgs(Request()).Contains("--download-sections"), "no trim");
+    Check(!Args(Request()).Contains("--download-sections"), "no trim");
 });
 
 Test("Playlists go into their own numbered folder", () =>
 {
-    var args = YtDlpService.BuildDownloadArgs(Request(playlist: true));
+    var args = Args(Request(playlist: true));
     Equal("--yes-playlist", args[0], "playlist mode");
-    Check(After(args, "--output")!.StartsWith("%(playlist_title,playlist_id).80B/%(playlist_index)03d - "), "folder and index");
+    Check(!args.Contains("--flat-playlist") && !args.Contains("--playlist-end"), "every item");
+    Equal(@"Mix\007 - Song", FileNames.For(Request(playlist: true), "Song", "Mix", 7), "folder and index");
+});
+
+Test("Without the playlist option, linked entries are not followed", () =>
+{
+    var args = Args(Request());
+    Check(args.Contains("--flat-playlist"), "flat");
+    Equal("20", After(args, "--playlist-end"), "a post's videos at most");
+});
+
+Test("Downloads stay in their private folder and never force an overwrite", () =>
+{
+    var args = Args(Request());
+    Equal(@"C:\Temp\job", After(args, "--paths"), "private folder");
+    Check(!args.Contains("--force-overwrites") && !args.Contains(@"C:\Downloads\Mura"), "output folder untouched");
+});
+
+// ---------- File names ----------
+
+Test("Trimmed names carry the range, so two cuts differ", () =>
+{
+    string Name(TimeSpan? start, TimeSpan? end) => FileNames.For(Request(start: start, end: end), "Song", null, null);
+    Equal("Song", Name(null, null), "whole");
+    Equal("Song (trim 1m20s-2m45.5s)", Name(TimeSpan.FromSeconds(80), TimeSpan.FromSeconds(165.5)), "minutes");
+    Equal("Song (trim 0s-45s)", Name(null, TimeSpan.FromSeconds(45)), "from the start");
+    Equal("Song (trim 26h00m05s-end)", Name(new TimeSpan(1, 2, 0, 5), null), "to the end");
+});
+
+Test("Names are safe on Windows and can't leave the folder", () =>
+{
+    Equal("A： ＂B＂ ⧸ C？ ñ", FileNames.Sanitize("A: \"B\" / C? ñ"), "forbidden characters");
+    Equal("one two", FileNames.Sanitize("one\ntwo\u0007"), "line break and control character");
+    Equal("_..", FileNames.Sanitize(".."), "parent folder");
+    Equal("_nul.x", FileNames.Sanitize("nul.x"), "device");
+    Equal("_COM1", FileNames.Sanitize("COM1"), "port");
+    Equal("Concert", FileNames.Sanitize("Concert"), "not a device");
+    Equal("_", FileNames.Sanitize("  "), "blank");
+    Equal(@"_.#\001 - ⧹⧹server⧹x", FileNames.For(Request(playlist: true), @"\\server\x", "..", 1), "playlist");
+    var longName = FileNames.For(Request(), new string('ñ', 200), null, null);
+    Equal(75, longName.Length, "150 bytes, whole characters");
+    Equal("Untitled", FileNames.For(Request(), null, null, null), "no title");
+});
+
+Test("A taken name gets a number and the existing file is not touched", () =>
+{
+    var output = Path.Combine(scratch, "out");
+    var old = NewFile("out", "Song.mp3", "old");
+    NewFile("out", "Other.mp4", "old");
+    Equal(Path.Combine(output, "Song (2).mp3"), FileNames.MoveToFreeName(NewFile("job", "1.mp3", "a"), output, "Song"), "second");
+    Equal(Path.Combine(output, "Song (3).mp3"), FileNames.MoveToFreeName(NewFile("job", "2.mp3", "b"), output, "Song"), "third");
+    Equal(Path.Combine(output, "Other.mp3"), FileNames.MoveToFreeName(NewFile("job", "3.mp3", "c"), output, "Other"), "other extension is free");
+    Equal("old", File.ReadAllText(old), "first file");
+    Equal(Path.Combine(output, "Mr. X vol. 2.mp3"), FileNames.MoveToFreeName(NewFile("job", "4.mp3", "d"), output, "Mr. X vol. 2"), "dots in the title");
+    Equal(Path.Combine(output, "Mix", "001 - A.mp3"), FileNames.MoveToFreeName(NewFile("job", "5.mp3", "e"), output + @"\", @"Mix\001 - A"), "playlist folder");
+});
+
+Test("Downloads that end at once keep one file each", () =>
+{
+    var output = Path.Combine(scratch, "parallel");
+    var sources = Enumerable.Range(0, 40).Select(i => NewFile("jobs", i + ".mp4", "file " + i)).ToArray();
+    var saved = new System.Collections.Concurrent.ConcurrentBag<string>();
+    Parallel.ForEach(sources, new ParallelOptions { MaxDegreeOfParallelism = 16 }, s => saved.Add(FileNames.MoveToFreeName(s, output, "Same")));
+    Equal(40, saved.Distinct().Count(), "different names");
+    Equal(40, Directory.GetFiles(output).Select(File.ReadAllText).Distinct().Count(), "nothing lost");
+});
+
+Test("A name that leads outside the folder is refused", () =>
+{
+    var source = NewFile("job", "6.mp3", "x");
+    try
+    {
+        FileNames.MoveToFreeName(source, Path.Combine(scratch, "out"), @"..\escaped");
+    }
+    catch (IOException)
+    {
+        Check(File.Exists(source), "source kept");
+        return;
+    }
+    throw new Exception("not refused");
+});
+
+Test("Only paths inside the private folder are accepted from yt-dlp", () =>
+{
+    Check(YtDlpService.IsInside(@"C:\T\job\00001.mp4", @"C:\T\job"), "inside");
+    Check(!YtDlpService.IsInside(@"C:\T\job\..\x.mp4", @"C:\T\job"), "parent");
+    Check(!YtDlpService.IsInside(@"C:\T\job2\x.mp4", @"C:\T\job"), "similar name");
+    Check(!YtDlpService.IsInside(@"C:\Windows\win.ini", @"C:\T\job"), "elsewhere");
+    Check(!YtDlpService.IsInside("", @"C:\T\job"), "empty");
+});
+
+// ---------- Preview ----------
+
+Test("Playlists, channels and user pages are lists whatever their address", () =>
+{
+    var list = Info("""{"_type": "playlist", "title": "Mix", "playlist_count": 12, "entries": [{"_type": "url", "ie_key": "Youtube"}]}""", null);
+    Check(list.IsPlaylist && list.OnlyPlaylist, "playlist");
+    Equal(12, list.PlaylistCount, "size");
+
+    var channel = Info("""{"_type": "playlist", "title": "Someone", "playlist_count": 3, "entries": [{"_type": "url", "ie_key": "YoutubeTab"}]}""", null);
+    Check(channel.IsPlaylist && channel.OnlyPlaylist, "channel");
+    Equal((int?)null, channel.PlaylistCount, "tabs are not videos");
+
+    var one = Info("""{"_type": "playlist", "title": "Mix", "playlist_count": 1, "entries": [{"_type": "url_transparent"}]}""", null);
+    Check(one.IsPlaylist, "a list of one still shows the option");
+});
+
+Test("A video inside a playlist offers both; a post with several videos is no list", () =>
+{
+    var both = Info("""{"_type": "video", "title": "Song", "duration": 60}""", """{"_type": "playlist", "title": "Mix", "playlist_count": 5}""");
+    Check(both.IsPlaylist && !both.OnlyPlaylist, "both");
+    Equal("Song", both.Title, "title");
+
+    var post = Info("""{"_type": "playlist", "title": "Post", "playlist_count": 2, "entries": [{"title": "a", "formats": []}]}""", null);
+    Check(!post.IsPlaylist && !post.OnlyPlaylist, "post");
+
+    var gone = Info(null, """{"_type": "playlist", "title": "Mix", "playlist_count": 5}""");
+    Check(gone.IsPlaylist && gone.OnlyPlaylist, "the video is gone, the list is not");
+});
+
+Test("An absurd duration does not make a valid link fail", () =>
+{
+    Equal((TimeSpan?)null, Info("""{"title": "x", "duration": 1e300}""", null).Duration, "huge");
+    Equal(TimeSpan.FromHours(30), Info("""{"title": "x", "duration": 108000}""", null).Duration, "30 hours");
+    Equal("0 B / 10 B", YtDlpService.ParseProgress("0|10|NA|NA|1e300").detail, "time left");
 });
 
 Test("Subtitles are embedded in the display language and English, but not in trims or audio", () =>
@@ -181,14 +394,14 @@ Test("Subtitles are embedded in the display language and English, but not in tri
     System.Globalization.CultureInfo.CurrentUICulture = new System.Globalization.CultureInfo("es-ES");
     try
     {
-        var args = YtDlpService.BuildDownloadArgs(Request() with { Subtitles = true });
+        var args = Args(Request() with { Subtitles = true });
         Check(args.Contains("--write-auto-subs") && args.Contains("--embed-subs"), "flags");
         Check(!args.Contains("--write-subs"), "no loose .vtt files");
         Equal("es,es-ES,es-419,en,en-US,en-GB", After(args, "--sub-langs"), "languages");
 
-        Check(!YtDlpService.BuildDownloadArgs(Request(start: TimeSpan.FromSeconds(5)) with { Subtitles = true }).Contains("--embed-subs"), "trim");
-        Check(!YtDlpService.BuildDownloadArgs(Request(MediaKind.Audio) with { Subtitles = true }).Contains("--embed-subs"), "audio");
-        Check(!YtDlpService.BuildDownloadArgs(Request()).Contains("--embed-subs"), "off by default");
+        Check(!Args(Request(start: TimeSpan.FromSeconds(5)) with { Subtitles = true }).Contains("--embed-subs"), "trim");
+        Check(!Args(Request(MediaKind.Audio) with { Subtitles = true }).Contains("--embed-subs"), "audio");
+        Check(!Args(Request()).Contains("--embed-subs"), "off by default");
     }
     finally
     {
@@ -378,6 +591,9 @@ foreach (var (name, body) in tests)
         Console.WriteLine($"  FAIL  {name}: {ex.Message}");
     }
 }
+
+if (Directory.Exists(scratch))
+    Directory.Delete(scratch, recursive: true);
 
 Console.WriteLine(failed == 0 ? $"All {tests.Count} tests passed." : $"{failed} of {tests.Count} tests failed.");
 return failed == 0 ? 0 : 1;

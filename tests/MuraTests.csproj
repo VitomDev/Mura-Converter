@@ -12,6 +12,9 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="..\Mura Converter\AppSettings.cs" Link="App\AppSettings.cs" />
+    <Compile Include="..\Mura Converter\ErrorLog.cs" Link="App\ErrorLog.cs" />
+    <Compile Include="..\Mura Converter\FileNames.cs" Link="App\FileNames.cs" />
     <Compile Include="..\Mura Converter\LaunchArgs.cs" Link="App\LaunchArgs.cs" />
     <Compile Include="..\Mura Converter\Models.cs" Link="App\Models.cs" />
     <Compile Include="..\Mura Converter\YtDlpService.cs" Link="App\YtDlpService.cs" />
