@@ -15,6 +15,7 @@ public partial class App : Application
         base.OnStartup(e);
         DispatcherUnhandledException += OnUnhandledException;
         AppDomain.CurrentDomain.UnhandledException += (_, error) => ErrorLog.Write(error.ExceptionObject);
+        TaskScheduler.UnobservedTaskException += (_, error) => ErrorLog.Write(error.Exception);
 
         if (LaunchArgs.IsQuit(e.Args))
         {

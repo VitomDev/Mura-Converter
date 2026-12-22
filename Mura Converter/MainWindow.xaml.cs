@@ -45,6 +45,11 @@ public partial class MainWindow : Window
     private Notifier notifier => notifierInstance ??= new Notifier(RestoreWindow);
     private Task? updateTask;
     private Task? cleanupTask;
+    private Task? recoveryTask;
+    private Task<List<Recovered>>? recoveryWork;
+    private Task? runningDownload;
+    // Stops moving files when Mura closes; the next session goes on with them.
+    private readonly CancellationTokenSource closing = new();
     private bool processing;
     private bool quietMode;
     private bool loadingUi = true;
@@ -85,6 +90,7 @@ public partial class MainWindow : Window
 
         // Nothing is downloading yet: clear what an earlier session left half-downloaded.
         cleanupTask = Task.Run(YtDlpService.CleanTemp);
+        recoveryTask = RecoverDeliveriesAsync();
 
         // yt-dlp must track YouTube's changes; refresh it at most once a day, silently in the background.
         if (DateTime.Now - settings.LastUpdateCheck > TimeSpan.FromDays(1))
@@ -276,9 +282,7 @@ public partial class MainWindow : Window
 
             if (info.IsPlaylist)
             {
-                PlaylistOption.Content = info.PlaylistCount.HasValue
-                    ? $"Download the whole playlist ({info.PlaylistCount} items)"
-                    : "Download the whole playlist";
+                PlaylistOption.Content = YtDlpService.AllOption(url, info.PlaylistCount);
                 PlaylistOption.Visibility = Visibility.Visible;
             }
 
@@ -872,7 +876,7 @@ public partial class MainWindow : Window
         var wholePlaylist = PlaylistOption.Visibility == Visibility.Visible && PlaylistOption.IsChecked == true;
         if (info is { OnlyPlaylist: true } && !wholePlaylist)
         {
-            SetHint("This link is a playlist or channel. Tick “Download the whole playlist” to download it.");
+            SetHint($"This link {(YtDlpService.HasPlaylist(url) ? "is a playlist" : "has several videos")}. Tick “{YtDlpService.AllOption(url, null)}” to download them.");
             return;
         }
         var title = wholePlaylist ? info?.PlaylistTitle ?? info?.Title : info?.Title;
@@ -923,27 +927,44 @@ public partial class MainWindow : Window
 
         try
         {
-            // Don't race the self-update replacing yt-dlp.exe.
+            // Don't race the self-update replacing yt-dlp.exe. If it fails, the current one still works.
             if (updateTask is { IsCompleted: false })
             {
                 SetHint("Updating the download engine…");
-                await updateTask;
+                await LogErrorsAsync(updateTask);
                 SetHint(null);
             }
 
             if (cleanupTask != null)
-                await cleanupTask;
+                await LogErrorsAsync(cleanupTask);
 
             do
             {
                 while (queue.FirstOrDefault(i => i.State == QueueState.Pending) is { } next)
-                    await RunItemAsync(next);
+                {
+                    try
+                    {
+                        await RunItemAsync(next);
+                    }
+                    catch (Exception ex)
+                    {
+                        // One item must not stop the others.
+                        ErrorLog.Write(ex);
+                        if (next.IsActive)
+                            next.Fail("Unexpected error: " + FirstLine(ex.Message), ex.Message);
+                    }
+                }
 
                 // The queue is empty: partial files of canceled or failed downloads are no longer needed.
-                await Task.Run(YtDlpService.CleanTemp);
+                await LogErrorsAsync(Task.Run(YtDlpService.CleanTemp));
             }
             // A link added while cleaning would otherwise wait for the next one.
             while (queue.Any(i => i.State == QueueState.Pending));
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.Write(ex);
+            SetHint("The queue stopped: " + FirstLine(ex.Message) + " Use Retry, or add another link, to go on.");
         }
         finally
         {
@@ -952,6 +973,62 @@ public partial class MainWindow : Window
 
         if (quietMode)
             _ = CloseSoonAsync();
+    }
+
+    private static async Task LogErrorsAsync(Task task)
+    {
+        try
+        {
+            await task;
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.Write(ex);
+        }
+    }
+
+    /// <summary>Downloads that were finished when Mura closed, or whose drive was missing.</summary>
+    private async Task RecoverDeliveriesAsync()
+    {
+        try
+        {
+            recoveryWork = Task.Run(() => YtDlpService.RecoverDeliveries(closing.Token));
+            foreach (var file in await recoveryWork)
+            {
+                var request = new DownloadRequest("", MediaKind.Video, default, default, 0, false, null, null, file.Folder);
+                var item = new QueueItem(request, file.Title) { FilePath = file.Path, State = QueueState.Done };
+                item.Status = file.Error == null ? "✓ Saved now, it was pending" : "Still not saved";
+                item.Detail = file.Error == null
+                    ? Path.GetFileName(file.Path)
+                    : $"{YtDlpService.FriendlyError(file.Error)} The file is safe in {file.Path}. Mura will try again the next time it opens.";
+                item.Error = item.Detail;
+                queue.Add(item);
+                RefreshQueuePanel();
+                if (file.Error == null)
+                    Announce("✓ A pending download was saved", file.Path);
+                else
+                    Announce("A download is still not saved", $"{file.Title}\n{item.Detail}", isError: true);
+            }
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.Write(ex);
+        }
+    }
+
+    /// <summary>Tells the end of a download. Failing at that does not change how the download went.</summary>
+    private void Announce(string heading, string text, bool isError = false)
+    {
+        try
+        {
+            if (!IsActive)
+                notifier.Show(heading, text, isError);
+            (isError ? SystemSounds.Hand : SystemSounds.Asterisk).Play();
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.Write(ex);
+        }
     }
 
     private async Task RunItemAsync(QueueItem item)
@@ -975,35 +1052,24 @@ public partial class MainWindow : Window
 
         try
         {
-            var result = await YtDlpService.DownloadAsync(item.Request, progress, item.Cancellation.Token);
-            var path = result.Path;
-            item.FilePath = path;
+            var download = YtDlpService.DownloadAsync(item.Request, progress, item.Cancellation.Token, closing.Token);
+            runningDownload = download;
+            var result = await download;
+            var whole = item.Request.WholePlaylist;
+            var complete = result.IsComplete(whole);
+            item.FilePath = result.Path;
             item.State = QueueState.Done;
             item.IsIndeterminate = false;
             item.Percent = 100;
-            // A single file that was saved is done; a list may have items that were not.
-            var incomplete = result.Saved < result.Total || item.Request.WholePlaylist && result.Errors.Count > 0;
-            if (incomplete)
-            {
-                item.Status = result.Saved < result.Total
-                    ? $"Saved {result.Saved} of {result.Total}"
-                    : $"Saved {result.Saved}, with errors";
-                item.Detail = result.Errors.Count > 0 ? YtDlpService.FriendlyError(result.Errors[0]) : null;
-                item.Error = result.Errors.Count > 0 ? string.Join('\n', result.Errors.Take(10).Select(FirstLine)) : null;
-            }
+            item.Status = result.Status(whole);
+            item.Detail = result.Detail(whole);
+            // The whole text is in the tooltip, as the line may be cut.
+            item.Error = complete ? null
+                : string.Join('\n', new[] { item.Detail }.Concat(result.Errors.Take(10).Select(FirstLine)).Where(t => !string.IsNullOrEmpty(t)).Distinct());
+            if (complete)
+                Announce("✓ Download complete", whole ? $"{item.Title}\n{item.Status}" : Path.GetFileName(result.Path));
             else
-            {
-                item.Status = "✓ Done";
-                item.Detail = item.Request.WholePlaylist ? Path.GetDirectoryName(path) : Path.GetFileName(path);
-            }
-            if (!IsActive)
-            {
-                if (incomplete)
-                    notifier.Show("Download incomplete", $"{item.Title}\n{item.Status}. {item.Detail}", isError: true);
-                else
-                    notifier.Show("✓ Download complete", item.Request.WholePlaylist ? item.Title : Path.GetFileName(path));
-            }
-            SystemSounds.Asterisk.Play();
+                Announce("Download incomplete", $"{item.Title}\n{item.Status}. {item.Detail}", isError: true);
         }
         catch (OperationCanceledException)
         {
@@ -1015,15 +1081,11 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            item.State = QueueState.Failed;
-            item.IsIndeterminate = false;
-            item.Percent = 0;
-            item.Status = "Error";
-            item.Detail = YtDlpService.FriendlyError(ex.Message);
-            item.Error = FirstLine(ex.Message);
-            if (!IsActive)
-                notifier.Show("Download failed", $"{item.Title}\n{item.Detail}", isError: true);
-            SystemSounds.Hand.Play();
+            // yt-dlp's own errors are expected; anything else is worth a trace.
+            if (ex is not InvalidOperationException)
+                ErrorLog.Write(ex);
+            item.Fail(YtDlpService.FriendlyError(ex.Message), FirstLine(ex.Message));
+            Announce("Download failed", $"{item.Title}\n{item.Detail}", isError: true);
         }
     }
 
@@ -1089,6 +1151,8 @@ public partial class MainWindow : Window
     {
         // Leave time for the last notification, unless the user opened the window meanwhile.
         await Task.Delay(TimeSpan.FromSeconds(6));
+        if (recoveryTask != null)
+            await recoveryTask;
         if (quietMode && !processing && WindowState == WindowState.Minimized)
             Close();
     }
@@ -1175,6 +1239,17 @@ public partial class MainWindow : Window
 
         foreach (var item in queue.Where(i => i.IsActive))
             item.Cancellation.Cancel();
+        closing.Cancel();
+        // A moment to stop yt-dlp and leave no half copies. If it takes longer nothing is lost: a file
+        // only gets its final name when it is whole, and the next session delivers what is pending.
+        try
+        {
+            Task.WaitAll(new[] { runningDownload, recoveryWork }.OfType<Task>().ToArray(), 3000);
+        }
+        catch (AggregateException)
+        {
+            // Canceled, as asked.
+        }
         notifierInstance?.Dispose();
     }
 
