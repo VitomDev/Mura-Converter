@@ -181,7 +181,7 @@ internal static class YtDlpService
         return new MediaInfo(
             Title: GetString(main, "title") ?? playlistTitle ?? "Untitled",
             Uploader: GetString(main, "uploader") ?? GetString(main, "channel"),
-            Duration: GetDouble(main, "duration") is > 0 and var seconds ? TimeSpan.FromSeconds(seconds) : null,
+            Duration: ToTimeSpan(GetDouble(main, "duration")),
             ThumbnailUrl: GetString(main, "thumbnail") ?? FirstThumbnail(main),
             IsPlaylist: isPlaylist && (video == null || playlistCount is null or > 1),
             PlaylistCount: playlistCount,
@@ -801,12 +801,23 @@ internal static class YtDlpService
             seconds = seconds * 60 + n;
         }
 
+        // Also false for NaN and infinity ("1e999" is one).
+        if (!(seconds <= MaxSeconds))
+            return false;
+
         value = TimeSpan.FromSeconds(seconds);
         return true;
     }
 
-    public static string FormatDuration(TimeSpan t) =>
-        t.ToString(t.TotalHours >= 1 ? @"h\:mm\:ss" : @"m\:ss", CultureInfo.InvariantCulture);
+    // Over a year: more than any media lasts, and well within what a TimeSpan can hold.
+    private const double MaxSeconds = 10_000 * 3600d;
+
+    private static TimeSpan? ToTimeSpan(double? seconds) =>
+        seconds is > 0 and <= MaxSeconds ? TimeSpan.FromSeconds(seconds.Value) : null;
+
+    public static string FormatDuration(TimeSpan t) => t.TotalHours >= 1
+        ? ((long)t.TotalHours).ToString(CultureInfo.InvariantCulture) + t.ToString(@"\:mm\:ss", CultureInfo.InvariantCulture)
+        : t.ToString(@"m\:ss", CultureInfo.InvariantCulture);
 
     private static async Task<JsonElement?> DumpJsonAsync(IEnumerable<string> extra, string url, CancellationToken cancellationToken)
     {
@@ -860,8 +871,8 @@ internal static class YtDlpService
             detail.Append(FormatBytes(downloaded ?? 0)).Append(" / ").Append(FormatBytes(total.Value));
         if (speed is > 0)
             detail.Append("  ·  ").Append(FormatBytes(speed.Value)).Append("/s");
-        if (eta is > 0)
-            detail.Append("  ·  ").Append(FormatDuration(TimeSpan.FromSeconds(eta.Value)));
+        if (ToTimeSpan(eta) is { } left)
+            detail.Append("  ·  ").Append(FormatDuration(left));
 
         return (percent, detail.ToString());
     }
