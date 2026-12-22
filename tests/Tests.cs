@@ -645,6 +645,10 @@ Test("Canceling keeps what was finished, and says so", () =>
 
 Test("If the last step fails, the download is saved as it came", () =>
 {
+    var (failed, folder, _) = NewSession(Request(MediaKind.Audio));
+    Finished(failed, folder, "00001.webm", "Song", list: null);
+    failed.Close();
+    Check(failed.Result(0) is var told && told.Status(false) == "Saved 1, with errors" && told.Detail(false)!.Contains("as it was downloaded"), "not just done");
 
     var (session, staging, output) = NewSession(Request(MediaKind.Audio));
     Started(staging, "00001.webm", "Song", null, null);

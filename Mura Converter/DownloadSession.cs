@@ -380,7 +380,17 @@ internal sealed class DownloadSession
 
     private void Finish(Item item)
     {
+        // yt-dlp goes on when a conversion fails, with the file as it came.
+        if (!IsConverted(item.Path))
+            NoteUnconverted(item);
         Finish(item.Path, NameOf(request, item), PlaceIn(item));
+    }
+
+    private bool IsConverted(string path)
+    {
+        var extension = Path.GetExtension(path).TrimStart('.');
+        return isAudio ? extension.Equals(request.AudioFormat.ToString(), StringComparison.OrdinalIgnoreCase)
+            : request.VideoFormat == VideoFormat.Webm || extension.Equals(request.VideoFormat.ToString(), StringComparison.OrdinalIgnoreCase);
     }
 
     private void NoteUnconverted(Item item) =>
