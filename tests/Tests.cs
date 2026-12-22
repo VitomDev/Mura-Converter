@@ -968,28 +968,48 @@ Test("The plan of a playlist leaves empty places, and looks inside its lists", (
     Check(all is { IsDone: true, Skipped: 2 } && all.SavedFile == "d.mp4", "nothing new");
 });
 
-Test("Many lists inside a list are read a few at once and up to a limit", () =>
+Test("Many lists inside a list are read a few at once: all the saved ones, and new ones up to a limit", () =>
 {
-    var saved = new SavedItems();
-    var urls = Enumerable.Range(0, 100).Select(i => "https://x/l" + i).ToList();
-    urls.ForEach(saved.AddList);
-    var (now, most, count) = (0, 0, 0);
-    var top = $$"""{"_type": "playlist", "id": "T", "title": "Top", "entries": [{{string.Join(',', urls.Select(u => $$"""{"_type": "url", "url": "{{u}}"}"""))}}]}""";
-    var plan = PlaylistPlan.CreateAsync("", saved, async url =>
+    static string Lists(string id, string kind, int count) =>
+        Json(new { _type = "playlist", id, title = id, entries = Enumerable.Range(0, count).Select(i => new { _type = "url", url = $"https://x/{id}/{i}", ie_key = kind }) });
+    static (PlaylistPlan Plan, int Count, int Most) Read(string top, SavedItems saved, Func<string, string> inner)
     {
-        if (url == "")
-            return (System.Text.Json.Nodes.JsonObject)System.Text.Json.Nodes.JsonNode.Parse(top)!;
-        Interlocked.Increment(ref count);
-        var running = Interlocked.Increment(ref now);
-        lock (urls)
-            most = Math.Max(most, running);
-        await Task.Delay(5);
-        Interlocked.Decrement(ref now);
-        return new System.Text.Json.Nodes.JsonObject { ["_type"] = "playlist", ["id"] = url, ["entries"] = new System.Text.Json.Nodes.JsonArray() };
-    }).Result!;
-    Check(count == 40 && most is > 1 and <= 4, $"{count} read, {most} at once");
-    var entries = plan.List!["entries"]!.AsArray();
-    Check(entries.Count == 100 && entries[39]!["entries"] != null && entries[40]!["url"] != null, "the others are left to yt-dlp");
+        var (now, most, count) = (0, 0, 0);
+        var sync = new object();
+        var plan = PlaylistPlan.CreateAsync("", saved, async url =>
+        {
+            if (url != "")
+            {
+                lock (sync)
+                {
+                    count++;
+                    most = Math.Max(most, ++now);
+                }
+                await Task.Delay(5);
+                lock (sync)
+                    now--;
+            }
+            return (System.Text.Json.Nodes.JsonObject)System.Text.Json.Nodes.JsonNode.Parse(url == "" ? top : inner(url))!;
+        }).Result!;
+        return (plan, count, most);
+    }
+
+    var saved = new SavedItems();
+    var file = NewFile("manylists", "a.mp4", "a");
+    for (var i = 0; i < 100; i++)
+    {
+        saved.AddList("https://x/T/" + i);
+        saved.Add(PlaylistRecord.ItemFor("L" + i, "Site", "a", "https://x/a", 1)!, file);
+    }
+    var again = Read(Lists("T", "Site", 100), saved,
+        url => Json(new { _type = "playlist", id = "L" + url.Split('/')[^1], title = "L", entries = new[] { new { _type = "url", url = "https://x/a", id = "a" } } }));
+    Check(again.Count == 100 && again.Most is > 1 and <= 4, $"{again.Count} read, {again.Most} at once");
+    Check(again.Plan is { IsDone: true, Skipped: 100 }, "nothing is downloaded again");
+
+    var tabs = Read(Lists("T", "YoutubeTab", 10), new SavedItems(), url => Lists("N" + url.Split('/')[^1], "YoutubeTab", 10));
+    Equal(40, tabs.Count, "new ones");
+    var last = tabs.Plan.List!["entries"]!.AsArray()[9]!["entries"]!.AsArray();
+    Check(last.Count == 10 && last.All(e => e!["url"] != null), "the others are left to yt-dlp");
 });
 
 Test("Lists that bring their videos inside, videos and shows are left to yt-dlp", () =>

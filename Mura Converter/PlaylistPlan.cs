@@ -13,14 +13,15 @@ internal sealed class PlaylistPlan
     // Lists inside lists: the tabs of a channel, or a page with playlists.
     private const int MaxDepth = 3;
     private const int MaxNewLists = 10;
-    // Each one takes a run of yt-dlp. The lists that are left over are downloaded without looking inside.
-    private const int MaxLists = 40;
+    // Each one takes a run of yt-dlp. New lists beyond this are downloaded without looking inside; those
+    // already saved are always read, or their videos would be downloaded twice.
+    private const int MaxNewListsInAll = 40;
     private const int ListsAtOnce = 4;
 
     private readonly SavedItems saved;
     private readonly Func<string, Task<JsonObject?>> read;
     private readonly SemaphoreSlim reading = new(ListsAtOnce);
-    private int listsLeft = MaxLists;
+    private int newListsLeft = MaxNewListsInAll;
     private readonly HashSet<(string?, string?)> lists = new();
     private readonly Dictionary<string, (string? List, string? Title, int Index)> places = new();
 
@@ -105,9 +106,10 @@ internal sealed class PlaylistPlan
             }
 
             places.TryAdd(url, (id, title, i + 1));
-            if (depth < MaxDepth && listsLeft > 0 && (saved.IsList(url) || tabs <= MaxNewLists && Text(entry, "ie_key") == "YoutubeTab"))
+            if (depth < MaxDepth && (saved.IsList(url) || newListsLeft > 0 && tabs <= MaxNewLists && Text(entry, "ie_key") == "YoutubeTab"))
             {
-                listsLeft--;
+                if (!saved.IsList(url))
+                    newListsLeft--;
                 inside.Add((i, url, ReadInTurnAsync(url)));
             }
         }
