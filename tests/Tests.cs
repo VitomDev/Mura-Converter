@@ -770,6 +770,19 @@ Test("Killed while a list goes on, the next session saves what was finished, onc
     }
 });
 
+Test("Killed when the list of pending files could not be written, nothing is lost", () =>
+{
+    var (session, staging, output) = NewSession(Request());
+    session.WriteTarget();
+    Finished(session, staging, "00001.mp4", "One", 1, 3);
+    // As an antivirus or a backup would have it.
+    using (new FileStream(Path.Combine(staging, "undelivered.json"), FileMode.Open, FileAccess.Read, FileShare.Read))
+        Finished(session, staging, "00002.mp4", "Two", 2, 3);
+    var (result, temp) = Killed(staging);
+    Equal("One.mp4|Two.mp4", string.Join('|', Files(output)), "files");
+    Check(result.Length == 2 && Directory.GetDirectories(temp).Length == 0, "once");
+});
+
 Test("Killed after joining a show, its parts are not saved too", () =>
 {
     var (session, staging, _) = NewSession(Request());

@@ -39,6 +39,8 @@ internal sealed class Deliveries
 
     private readonly string staging;
     private readonly List<Delivery> pending;
+    // Waiting for the list of pending files to be really written.
+    private readonly List<string> toMark = new();
 
     public Deliveries(string staging) : this(staging, new List<Delivery>())
     {
@@ -69,8 +71,8 @@ internal sealed class Deliveries
         pending.Add(delivery);
         lock (Kept)
             Kept.Add(staging);
+        toMark.Add(delivery.File);
         SaveJournal();
-        MarkListed(delivery.File);
         return delivery;
     }
 
@@ -87,13 +89,17 @@ internal sealed class Deliveries
         pending.RemoveAll(d => names.Contains(d.File));
     }
 
-    private void MarkListed(string file)
+    /// <summary>Only after writing the list: a file that is in neither place is looked for in yt-dlp's.</summary>
+    private void MarkListed()
     {
+        if (toMark.Count == 0)
+            return;
         try
         {
             using var stream = new FileStream(Path.Combine(staging, ListedName), FileMode.Append, FileAccess.Write);
-            stream.Write(System.Text.Encoding.UTF8.GetBytes(file + "\n"));
+            stream.Write(System.Text.Encoding.UTF8.GetBytes(string.Concat(toMark.Select(f => f + "\n"))));
             stream.Flush(flushToDisk: true);
+            toMark.Clear();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -156,6 +162,7 @@ internal sealed class Deliveries
                 File.Delete(journal);
                 lock (Kept)
                     Kept.Remove(staging);
+                MarkListed();
                 return;
             }
             using (var stream = new FileStream(journal + ".tmp", FileMode.Create, FileAccess.Write))
@@ -164,6 +171,7 @@ internal sealed class Deliveries
                 stream.Flush(flushToDisk: true);
             }
             File.Move(journal + ".tmp", journal, overwrite: true);
+            MarkListed();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
