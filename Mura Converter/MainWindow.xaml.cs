@@ -1053,8 +1053,16 @@ public partial class MainWindow : Window
 
     private void QueueItemShow_Click(object sender, RoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.DataContext is QueueItem { FilePath: { } path } && File.Exists(path))
+        if ((sender as FrameworkElement)?.DataContext is not QueueItem { FilePath: { } path } || !File.Exists(path))
+            return;
+        try
+        {
             Process.Start("explorer.exe", $"/select,\"{path}\"");
+        }
+        catch (Exception ex)
+        {
+            SetHint("Could not open the folder: " + FirstLine(ex.Message));
+        }
     }
 
     private void ClearFinished_Click(object sender, RoutedEventArgs e)
@@ -1104,8 +1112,16 @@ public partial class MainWindow : Window
 
     private void OpenFolder_Click(object sender, RoutedEventArgs e)
     {
-        Directory.CreateDirectory(settings.OutputFolder);
-        Process.Start("explorer.exe", $"\"{settings.OutputFolder}\"");
+        try
+        {
+            Directory.CreateDirectory(settings.OutputFolder);
+            Process.Start("explorer.exe", $"\"{settings.OutputFolder}\"");
+        }
+        catch (Exception ex)
+        {
+            // E.g. a folder on a drive that is not connected.
+            SetHint("Could not open the folder: " + FirstLine(ex.Message));
+        }
     }
 
     // ---------- Window chrome ----------
