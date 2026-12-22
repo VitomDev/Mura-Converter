@@ -69,7 +69,7 @@ Optional: installing [Deno](https://deno.com) (`winget install DenoLand.Deno`) l
 
 From a terminal: `MuraConverter.exe mp3 <link>` or `MuraConverter.exe mp4 <link>` downloads straight away without opening the window; `--clipboard` takes the copied link and `--dir <folder>` picks where it goes.
 
-Trimmed files carry the range in their name, e.g. *(trim 1m20s-2m45s)*. Playlists go into a folder named after the playlist, numbered in order. A file that already exists is never replaced: the new one gets a number, *Title (2)*. A repeated playlist, with the same options and folder, skips the items whose file is still there as Mura saved it. Podcasts and pages that yt-dlp only reads in a generic way are downloaded whole again, as their videos can't be told apart.
+Trimmed files carry the range in their name, e.g. *(trim 1m20s-2m45s)*. Playlists go into a folder named after the playlist, numbered in order. A file that already exists is never replaced: the new one gets a number, *Title (2)*. That includes downloading the same video, audio or cut again. A repeated playlist, with the same options and folder, skips the items whose file is still there as Mura saved it. Podcasts and pages that yt-dlp only reads in a generic way are downloaded whole again, as their videos can't be told apart.
 
 If the download folder is not available when a download ends, or Mura is closed while saving it, the finished file is kept and Mura saves it the next time it opens. In the queue you can also save it in another folder or discard it.
 
