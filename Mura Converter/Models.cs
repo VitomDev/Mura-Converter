@@ -53,7 +53,11 @@ internal sealed record MediaInfo(
     int? PlaylistCount,
     string? PlaylistTitle,
     PreviewStream? Stream = null,
-    PreviewStream? CoverStream = null);
+    PreviewStream? CoverStream = null,
+    bool OnlyPlaylist = false);
+
+/// <summary>What a download left: the last file, and for playlists how many items of the total were saved.</summary>
+internal sealed record DownloadResult(string Path, int Saved, int Total, IReadOnlyList<string> Errors);
 
 /// <summary>A low-resolution stream of a video, used to grab single frames for the trim preview.</summary>
 internal sealed record PreviewStream(string Url, IReadOnlyDictionary<string, string> Headers);

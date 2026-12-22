@@ -14,6 +14,13 @@ internal static class YtDlpService
     private const string ProgressTag = "[P]";
     private const string TitleTag = "[T]";
     private const string FileTag = "[F]";
+    private const string ListTag = "[L]";
+
+    // A post on a social network can hold several videos, and they all download together (20 is
+    // Instagram's limit). Anything longer is a list, and needs "Download the whole playlist".
+    private const int MaxPostItems = 20;
+    internal const string NeedsPlaylistOption =
+        "This link is a playlist or channel. Paste it in Mura and tick “Download the whole playlist”.";
 
     private static readonly string ToolsDir = Path.Combine(AppContext.BaseDirectory, "tools");
     private static readonly string YtDlpPath = Path.Combine(ToolsDir, "yt-dlp.exe");
@@ -130,16 +137,30 @@ internal static class YtDlpService
     /// </summary>
     public static async Task<MediaInfo> GetInfoAsync(string url, CancellationToken cancellationToken)
     {
-        var single = DumpJsonAsync(new[] { "--no-playlist" }, url, cancellationToken);
+        // Only the first entry of a list: enough for title and size without paging through all of it.
+        string[] firstEntry = { "--flat-playlist", "--playlist-end", "1" };
+        var single = DumpJsonAsync(new[] { "--no-playlist" }.Concat(firstEntry), url, cancellationToken);
         var list = HasPlaylist(url)
-            // Only the first entry: enough for title and size without paging through the whole list.
-            ? DumpJsonAsync(new[] { "--yes-playlist", "--flat-playlist", "--playlist-end", "1" }, url, cancellationToken)
+            ? DumpJsonAsync(new[] { "--yes-playlist" }.Concat(firstEntry), url, cancellationToken)
             : Task.FromResult<JsonElement?>(null);
 
-        // A pure playlist link fails or returns the playlist itself in "single" mode; that's fine.
+        // The video of a playlist link may be gone while the playlist is still there.
         JsonElement? video = null;
         try { video = await single; } catch (InvalidOperationException) when (HasPlaylist(url)) { }
-        var playlist = await list;
+        return ReadInfo(video, await list);
+    }
+
+    /// <summary>
+    /// Joins what yt-dlp says about a link without its playlist (<paramref name="video"/>) and with it.
+    /// </summary>
+    internal static MediaInfo ReadInfo(JsonElement? video, JsonElement? playlist)
+    {
+        // Playlists, channels and user pages are lists in both modes, whatever their address looks like.
+        if (video is { } v && IsList(v))
+        {
+            playlist = v;
+            video = null;
+        }
 
         if (video == null && playlist == null)
             throw new InvalidOperationException("Could not read the link.");
@@ -147,46 +168,129 @@ internal static class YtDlpService
         string? playlistTitle = null;
         int? playlistCount = null;
         var isPlaylist = false;
-        if (playlist is { } p && GetString(p, "_type") == "playlist")
+        if (playlist is { } p && GetString(p, "_type") is "playlist" or "multi_video")
         {
             isPlaylist = true;
-            playlistTitle = GetString(p, "title");
-            playlistCount = GetInt(p, "playlist_count");
+            playlistTitle = GetString(playlist.Value, "title");
+            // The entries of a channel are its tabs (videos, shorts…): their number says nothing.
+            if (FirstEntry(playlist.Value) is not { } entry || GetString(entry, "ie_key") != "YoutubeTab")
+                playlistCount = GetInt(playlist.Value, "playlist_count");
         }
 
         var main = video ?? playlist!.Value;
-        var duration = GetDouble(main, "duration");
-
         return new MediaInfo(
             Title: GetString(main, "title") ?? playlistTitle ?? "Untitled",
             Uploader: GetString(main, "uploader") ?? GetString(main, "channel"),
-            Duration: duration is > 0 ? TimeSpan.FromSeconds(duration.Value) : null,
+            Duration: GetDouble(main, "duration") is > 0 and var seconds ? TimeSpan.FromSeconds(seconds) : null,
             ThumbnailUrl: GetString(main, "thumbnail") ?? FirstThumbnail(main),
-            IsPlaylist: isPlaylist && playlistCount is null or > 1,
+            IsPlaylist: isPlaylist && (video == null || playlistCount is null or > 1),
             PlaylistCount: playlistCount,
             PlaylistTitle: playlistTitle,
-            Stream: video is { } v ? PickPreviewStream(v) : null,
-            CoverStream: video is { } c ? PickPreviewStream(c, maxHeight: 1080) : null);
+            Stream: video is { } s ? PickPreviewStream(s) : null,
+            CoverStream: video is { } c ? PickPreviewStream(c, maxHeight: 1080) : null,
+            OnlyPlaylist: isPlaylist && video == null);
     }
 
-    /// <summary>Runs one queued download and returns the last file written.</summary>
-    public static async Task<string> DownloadAsync(
+    /// <summary>
+    /// True for playlists, channels and user pages, whose entries are links to other videos. False for
+    /// a video, and for a post with several videos, which come complete inside it.
+    /// </summary>
+    private static bool IsList(JsonElement info)
+    {
+        if (GetString(info, "_type") is not ("playlist" or "multi_video"))
+            return false;
+        return FirstEntry(info) is not { } first ||
+               GetString(first, "_type") is "url" or "url_transparent" ||
+               GetInt(info, "playlist_count") > MaxPostItems;
+    }
+
+    private static JsonElement? FirstEntry(JsonElement info) =>
+        info.TryGetProperty("entries", out var entries) && entries.ValueKind == JsonValueKind.Array &&
+        entries.GetArrayLength() > 0 && entries[0].ValueKind == JsonValueKind.Object
+            ? entries[0]
+            : null;
+
+    /// <summary>
+    /// Runs one queued download. yt-dlp works in a private folder, and each finished file is moved
+    /// from there to the output folder under a free name.
+    /// </summary>
+    public static async Task<DownloadResult> DownloadAsync(
         DownloadRequest request,
         IProgress<DownloadProgress>? progress,
         CancellationToken cancellationToken)
     {
         EnsureTools();
         Directory.CreateDirectory(request.OutputFolder);
+        var staging = Path.Combine(TempDir, Guid.NewGuid().ToString("N")[..12]);
+        Directory.CreateDirectory(staging);
 
-        var args = BuildDownloadArgs(request);
+        var saving = new object();
+        var closed = false;
+        try
+        {
+            return await DownloadToAsync(staging, request, progress, save =>
+            {
+                lock (saving)
+                {
+                    if (!closed)
+                        save();
+                }
+            }, cancellationToken);
+        }
+        finally
+        {
+            // Waits for a file that is being moved right now, and lets no other one start.
+            await Task.Run(() =>
+            {
+                lock (saving)
+                    closed = true;
+                DeleteFolder(staging);
+            }, CancellationToken.None);
+        }
+    }
+
+    private static async Task<DownloadResult> DownloadToAsync(
+        string staging,
+        DownloadRequest request,
+        IProgress<DownloadProgress>? progress,
+        Action<Action> whileOpen,
+        CancellationToken cancellationToken)
+    {
+        // The cover is replaced once yt-dlp ends, so that file is moved after that.
+        var cover = request is { Kind: MediaKind.Audio, AudioFormat: AudioFormat.Mp3 or AudioFormat.M4a, WholePlaylist: false,
+                                 CoverStream: not null, CoverSeconds: not null };
+        var finished = new List<(string Path, string Name)>();
         string? lastPath = null;
         string? title = null;
         string? counter = null;
         var files = 0;
+        // Entries of each playlist (a channel has several), to know how many failed.
+        var entries = new Dictionary<string, int>();
+        var listItems = 0;
+        var isList = false;
         var stream = 0;
         var lastPercent = 0d;
         var errors = new List<string>();
         var isAudio = request.Kind == MediaKind.Audio;
+
+        void AddError(string error)
+        {
+            lock (errors)
+                errors.Add(error);
+        }
+
+        void Save(string path, string name)
+        {
+            try
+            {
+                lastPath = FileNames.MoveToFreeName(path, request.OutputFolder, name);
+                files++;
+            }
+            catch (Exception ex)
+            {
+                AddError(ex.Message);
+            }
+        }
 
         void OnLine(string line)
         {
@@ -201,19 +305,35 @@ internal static class YtDlpService
                 var stage = !isAudio && stream > 0 ? "Downloading audio" : "Downloading";
                 progress?.Report(new DownloadProgress(counter + stage, p.percent, p.detail, title));
             }
-            else if (line.StartsWith(TitleTag, StringComparison.Ordinal))
+            else if (ParseTagged(line, TitleTag) is { } start)
             {
-                var parts = line[TitleTag.Length..].Split('|', 3);
-                title = parts.Length == 3 ? parts[2] : line[TitleTag.Length..];
-                counter = parts.Length == 3 && parts[0].Length > 0 && parts[1].Length > 0 ? $"{parts[0]}/{parts[1]} · " : null;
+                title = GetString(start, "title");
+                var index = GetInt(start, "playlist_index");
+                var count = GetInt(start, "n_entries");
+                counter = index.HasValue && count.HasValue ? $"{index}/{count} · " : null;
+                if (count.HasValue)
+                    entries[GetString(start, "playlist_id") ?? ""] = count.Value;
                 stream = 0;
                 lastPercent = 0;
                 progress?.Report(new DownloadProgress(counter + "Downloading", 0, null, title));
             }
-            else if (line.StartsWith(FileTag, StringComparison.Ordinal))
+            else if (ParseTagged(line, FileTag) is { } file)
             {
-                lastPath = line[FileTag.Length..].Trim();
-                files++;
+                var path = GetString(file, "filepath");
+                // Only files yt-dlp has just written in this download's own folder.
+                if (path == null || !IsInside(path, staging) || !File.Exists(path))
+                    return;
+                var name = FileNames.For(request, GetString(file, "title"),
+                    GetString(file, "playlist_title") ?? GetString(file, "playlist_id"), GetInt(file, "playlist_index"));
+                if (cover)
+                    finished.Add((path, name));
+                else
+                    whileOpen(() => Save(path, name));
+            }
+            else if (ParseTagged(line, ListTag) is { } list)
+            {
+                isList = true;
+                listItems = Math.Max(listItems, GetInt(list, "playlist_count") ?? 0);
             }
             else if (line.StartsWith("[Merger]") || line.StartsWith("[ExtractAudio]") ||
                      line.StartsWith("[VideoRemuxer]") || line.StartsWith("[EmbedThumbnail]"))
@@ -226,35 +346,90 @@ internal static class YtDlpService
         void OnError(string line)
         {
             if (line.StartsWith("ERROR:", StringComparison.Ordinal))
-                errors.Add(line["ERROR:".Length..].Trim());
+                AddError(line["ERROR:".Length..].Trim());
         }
 
-        var exitCode = await RunAsync(args, OnLine, OnError, cancellationToken);
+        var exitCode = await RunAsync(BuildDownloadArgs(request, staging), OnLine, OnError, cancellationToken);
 
-        // With --ignore-errors a playlist may finish with some failed entries; that still counts as done.
+        if (finished.Count > 0)
+        {
+            progress?.Report(new DownloadProgress(counter + "Adding the cover", null, null, title));
+            await TrySetCoverAsync(finished[^1].Path, staging, request.CoverStream!, request.CoverSeconds!.Value, cancellationToken);
+            await Task.Run(() => whileOpen(() => finished.ForEach(f => Save(f.Path, f.Name))), CancellationToken.None);
+        }
+
+        // With --ignore-errors a playlist may finish with some failed entries; the result says how many.
         if (lastPath == null)
         {
-            var message = errors.Count > 0 ? errors[0] : $"yt-dlp exited with code {exitCode}.";
+            var message = errors.Count > 0 ? errors[0]
+                : isList && !request.WholePlaylist ? NeedsPlaylistOption
+                : $"yt-dlp exited with code {exitCode}.";
             throw new InvalidOperationException(message);
         }
 
-        if (request is { Kind: MediaKind.Audio, AudioFormat: AudioFormat.Mp3 or AudioFormat.M4a, WholePlaylist: false,
-                         CoverStream: { } coverStream, CoverSeconds: { } coverSeconds })
+        var total = Math.Max(files, entries.Values.Sum());
+        if (!request.WholePlaylist && listItems > MaxPostItems)
         {
-            progress?.Report(new DownloadProgress(counter + "Adding the cover", null, null, title));
-            await TrySetCoverAsync(lastPath, coverStream, coverSeconds, cancellationToken);
+            // Only the start of a long list was downloaded.
+            total = Math.Max(total, listItems);
+            errors.Insert(0, NeedsPlaylistOption);
         }
+        return new DownloadResult(lastPath, files, total, errors);
+    }
 
-        return lastPath;
+    private static JsonElement? ParseTagged(string line, string tag)
+    {
+        if (!line.StartsWith(tag, StringComparison.Ordinal))
+            return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(line[tag.Length..]);
+            return doc.RootElement.ValueKind == JsonValueKind.Object ? doc.RootElement.Clone() : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    internal static bool IsInside(string path, string folder)
+    {
+        try
+        {
+            return Path.GetFullPath(path).StartsWith(Path.GetFullPath(folder) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    private static void DeleteFolder(string folder)
+    {
+        // A program that was just stopped can hold its files for a moment.
+        for (var attempt = 0; attempt < 10; attempt++)
+        {
+            try
+            {
+                Directory.Delete(folder, recursive: true);
+                return;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return;
+            }
+            catch
+            {
+                Thread.Sleep(100);
+            }
+        }
+        // CleanTemp tries again when the queue ends.
     }
 
     /// <summary>The yt-dlp command line for one queued download.</summary>
-    internal static List<string> BuildDownloadArgs(DownloadRequest request)
+    internal static List<string> BuildDownloadArgs(DownloadRequest request, string staging)
     {
         var trimmed = request.TrimStart.HasValue || request.TrimEnd.HasValue;
-        var name = trimmed ? "%(title).140B (trim).%(ext)s" : "%(title).150B.%(ext)s";
-        var output = request.WholePlaylist ? "%(playlist_title,playlist_id).80B/%(playlist_index)03d - " + name : name;
-
         var args = new List<string>
         {
             request.WholePlaylist ? "--yes-playlist" : "--no-playlist",
@@ -265,17 +440,23 @@ internal static class YtDlpService
             "--encoding", "utf-8",
             "--ffmpeg-location", ToolsDir,
             "--concurrent-fragments", "4",
-            "--windows-filenames",
             "--no-mtime",
-            "--paths", request.OutputFolder,
-            "--paths", "temp:" + TempDir,
-            "--output", output,
+            "--paths", staging,
+            // One number per file, so two videos with the same title can't meet here. FileNames gives the real name.
+            "--output", "%(autonumber)05d.%(ext)s",
             "--progress-template",
             "download:" + ProgressTag + "%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s",
-            "--print", "before_dl:" + TitleTag + "%(playlist_index|)s|%(n_entries|)s|%(title)s",
-            "--print", "after_move:" + FileTag + "%(filepath)s",
+            // As JSON: a line break in a title can't start a line of its own.
+            "--print", "before_dl:" + TitleTag + "%(.{title,playlist_id,playlist_index,n_entries})j",
+            "--print", "after_move:" + FileTag + "%(.{filepath,title,playlist_title,playlist_id,playlist_index})j",
+            "--print", "playlist:" + ListTag + "%(.{playlist_count})j",
             "--embed-metadata",
         };
+
+        // Without the playlist option, entries that are links to other videos are left alone: a playlist
+        // or channel downloads nothing (and Mura says why), while a post still gives all its videos.
+        if (!request.WholePlaylist)
+            args.AddRange(new[] { "--flat-playlist", "--playlist-end", MaxPostItems.ToString(CultureInfo.InvariantCulture) });
 
         if (request.Kind == MediaKind.Audio)
         {
@@ -471,12 +652,11 @@ internal static class YtDlpService
     /// Replaces the cover yt-dlp embedded (the video thumbnail) with the chosen frame, up to 720p.
     /// If anything fails the file simply keeps the thumbnail.
     /// </summary>
-    private static async Task TrySetCoverAsync(string audioPath, PreviewStream stream, double seconds, CancellationToken cancellationToken)
+    private static async Task TrySetCoverAsync(
+        string audioPath, string staging, PreviewStream stream, double seconds, CancellationToken cancellationToken)
     {
-        Directory.CreateDirectory(TempDir);
-        var id = Guid.NewGuid().ToString("N");
-        var cover = Path.Combine(TempDir, id + ".jpg");
-        var output = Path.Combine(TempDir, id + Path.GetExtension(audioPath));
+        var cover = Path.Combine(staging, "cover.jpg");
+        var output = Path.Combine(staging, "cover" + Path.GetExtension(audioPath));
         try
         {
             var image = await GrabFrameAsync(stream, seconds, cancellationToken, height: 720, quality: 2);
@@ -493,11 +673,6 @@ internal static class YtDlpService
         catch
         {
             // Keeps the thumbnail as its cover.
-        }
-        finally
-        {
-            try { File.Delete(cover); } catch { /* cleaned with the temp folder */ }
-            try { File.Delete(output); } catch { /* cleaned with the temp folder */ }
         }
     }
 
@@ -586,7 +761,7 @@ internal static class YtDlpService
             return "Could not connect. Check your internet connection.";
         if (Has("No space left on device", "not enough space on the disk"))
             return "The disk is full.";
-        if (Has("Permission denied", "Access is denied"))
+        if (Has("Permission denied", "Access is denied", "Access to the path"))
             return "Mura could not write to the download folder.";
 
         var line = text.Split('\n', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim() ?? "";
@@ -633,7 +808,7 @@ internal static class YtDlpService
     public static string FormatDuration(TimeSpan t) =>
         t.ToString(t.TotalHours >= 1 ? @"h\:mm\:ss" : @"m\:ss", CultureInfo.InvariantCulture);
 
-    private static async Task<JsonElement?> DumpJsonAsync(string[] extra, string url, CancellationToken cancellationToken)
+    private static async Task<JsonElement?> DumpJsonAsync(IEnumerable<string> extra, string url, CancellationToken cancellationToken)
     {
         EnsureTools();
         var json = new StringBuilder();
@@ -744,13 +919,23 @@ internal static class YtDlpService
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
 
+        void Kill()
+        {
+            try { process.Kill(entireProcessTree: true); } catch { /* already gone */ }
+        }
+
+        // At once, and not after the await: when Mura is closing there may be no after.
+        using var kill = cancellationToken.Register(Kill);
         try
         {
             await process.WaitForExitAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
         }
         catch (OperationCanceledException)
         {
-            try { process.Kill(entireProcessTree: true); } catch { /* already gone */ }
+            // Its files can only be deleted once it is gone.
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            try { await process.WaitForExitAsync(limit.Token); } catch (OperationCanceledException) { /* cleaned later */ }
             throw;
         }
 

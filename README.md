@@ -69,7 +69,7 @@ Optional: installing [Deno](https://deno.com) (`winget install DenoLand.Deno`) l
 
 From a terminal: `MuraConverter.exe mp3 <link>` or `MuraConverter.exe mp4 <link>` downloads straight away without opening the window; `--clipboard` takes the copied link and `--dir <folder>` picks where it goes.
 
-Trimmed files end in *(trim)*. Playlists go into a folder named after the playlist, numbered in order.
+Trimmed files carry the range in their name, e.g. *(trim 1m20s-2m45s)*. Playlists go into a folder named after the playlist, numbered in order. A file that already exists is never replaced: the new one gets a number, *Title (2)*.
 
 The frames for trimming and for the cover are read straight from a small stream of the video, a few kilobytes each: nothing is downloaded until you click **Download**.
 

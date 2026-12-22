@@ -273,8 +273,6 @@ public partial class MainWindow : Window
                     ? $"Download the whole playlist ({info.PlaylistCount} items)"
                     : "Download the whole playlist";
                 PlaylistOption.Visibility = Visibility.Visible;
-                // A bare playlist link has no single video to fall back to.
-                PlaylistOption.IsChecked = info.Duration == null;
             }
 
             if (info.ThumbnailUrl != null)
@@ -852,6 +850,11 @@ public partial class MainWindow : Window
 
         var info = preview?.Url == url ? preview.Value.Info : null;
         var wholePlaylist = PlaylistOption.Visibility == Visibility.Visible && PlaylistOption.IsChecked == true;
+        if (info is { OnlyPlaylist: true } && !wholePlaylist)
+        {
+            SetHint("This link is a playlist or channel. Tick “Download the whole playlist” to download it.");
+            return;
+        }
         var title = wholePlaylist ? info?.PlaylistTitle ?? info?.Title : info?.Title;
 
         var request = BuildRequest(url, settings.OutputFolder, wholePlaylist, start, end);
@@ -952,15 +955,34 @@ public partial class MainWindow : Window
 
         try
         {
-            var path = await YtDlpService.DownloadAsync(item.Request, progress, item.Cancellation.Token);
+            var result = await YtDlpService.DownloadAsync(item.Request, progress, item.Cancellation.Token);
+            var path = result.Path;
             item.FilePath = path;
             item.State = QueueState.Done;
             item.IsIndeterminate = false;
             item.Percent = 100;
-            item.Status = "✓ Done";
-            item.Detail = item.Request.WholePlaylist ? Path.GetDirectoryName(path) : Path.GetFileName(path);
+            // A single file that was saved is done; a list may have items that were not.
+            var incomplete = result.Saved < result.Total || item.Request.WholePlaylist && result.Errors.Count > 0;
+            if (incomplete)
+            {
+                item.Status = result.Saved < result.Total
+                    ? $"Saved {result.Saved} of {result.Total}"
+                    : $"Saved {result.Saved}, with errors";
+                item.Detail = result.Errors.Count > 0 ? YtDlpService.FriendlyError(result.Errors[0]) : null;
+                item.Error = result.Errors.Count > 0 ? string.Join('\n', result.Errors.Take(10).Select(FirstLine)) : null;
+            }
+            else
+            {
+                item.Status = "✓ Done";
+                item.Detail = item.Request.WholePlaylist ? Path.GetDirectoryName(path) : Path.GetFileName(path);
+            }
             if (!IsActive)
-                notifier.Show("✓ Download complete", item.Request.WholePlaylist ? item.Title : Path.GetFileName(path));
+            {
+                if (incomplete)
+                    notifier.Show("Download incomplete", $"{item.Title}\n{item.Status}. {item.Detail}", isError: true);
+                else
+                    notifier.Show("✓ Download complete", item.Request.WholePlaylist ? item.Title : Path.GetFileName(path));
+            }
             SystemSounds.Asterisk.Play();
         }
         catch (OperationCanceledException)
