@@ -19,6 +19,7 @@
     <Compile Include="..\Mura Converter\FileNames.cs" Link="App\FileNames.cs" />
     <Compile Include="..\Mura Converter\LaunchArgs.cs" Link="App\LaunchArgs.cs" />
     <Compile Include="..\Mura Converter\Models.cs" Link="App\Models.cs" />
+    <Compile Include="..\Mura Converter\PlaylistPlan.cs" Link="App\PlaylistPlan.cs" />
     <Compile Include="..\Mura Converter\PlaylistRecord.cs" Link="App\PlaylistRecord.cs" />
     <Compile Include="..\Mura Converter\YtDlpService.cs" Link="App\YtDlpService.cs" />
   </ItemGroup>

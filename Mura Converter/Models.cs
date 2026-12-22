@@ -57,22 +57,29 @@ internal sealed record MediaInfo(
     bool OnlyPlaylist = false);
 
 /// <summary>A finished file that could not be moved to the output folder, and why.</summary>
-internal sealed record KeptFile(string Path, string Error);
+internal sealed record KeptFile(string Path, string Error, string Title)
+{
+    public string Detail => $"{YtDlpService.FriendlyError(Error)} The file is safe in {Path}. " +
+        "Save it in another folder or discard it; if not, Mura will try again the next time it opens.";
+}
 
 /// <summary>
 /// What a download left. Total does not count the items that were skipped because they were already there.
 /// Note is something the user should know, such as what was left out.
 /// </summary>
 internal sealed record DownloadResult(string Path, int Saved, int Total, IReadOnlyList<string> Errors,
-    int Skipped = 0, string? Note = null, KeptFile? Kept = null)
+    int Skipped = 0, string? Note = null, IReadOnlyList<KeptFile>? KeptFiles = null, bool Canceled = false)
 {
+    public IReadOnlyList<KeptFile> Kept => KeptFiles ?? Array.Empty<KeptFile>();
+
     /// <summary>A single file that was saved is complete even if yt-dlp complained about something.</summary>
     public bool IsComplete(bool wholePlaylist) =>
-        Saved >= Total && Note == null && Kept == null && !(wholePlaylist && Errors.Count > 0);
+        Saved >= Total && Note == null && Kept.Count == 0 && !Canceled && !(wholePlaylist && Errors.Count > 0);
 
     public string Status(bool wholePlaylist)
     {
-        var status = Kept != null && Saved == 0 ? "Could not save it"
+        var status = Canceled ? Saved == 0 ? "Canceled" : $"Canceled · {Saved} already saved"
+            : Kept.Count > 0 && Saved == 0 ? "Could not save it"
             : Saved < Total ? $"Saved {Saved} of {Total}"
             : !IsComplete(wholePlaylist) ? Saved == 0 ? "Some items failed" : $"Saved {Saved}, with errors"
             : Saved == 0 ? "✓ Nothing new"
@@ -81,8 +88,8 @@ internal sealed record DownloadResult(string Path, int Saved, int Total, IReadOn
     }
 
     public string? Detail(bool wholePlaylist) =>
-        Kept != null ? $"{YtDlpService.FriendlyError(Kept.Error)} The file is safe in {Kept.Path}. Mura will try again the next time it opens."
-        : Note ?? (!IsComplete(wholePlaylist) ? Errors.Count > 0 ? YtDlpService.FriendlyError(Errors[0]) : null
+        Kept.Count > 0 ? Kept[^1].Detail
+        : Note ?? (!IsComplete(wholePlaylist) && !Canceled ? Errors.Count > 0 ? YtDlpService.FriendlyError(Errors[0]) : null
         : wholePlaylist ? System.IO.Path.GetDirectoryName(Path)
         : System.IO.Path.GetFileName(Path));
 }
@@ -111,6 +118,7 @@ internal sealed class QueueItem : INotifyPropertyChanged
     private QueueState state = QueueState.Pending;
     private string? filePath;
     private string? error;
+    private string? keptPath;
 
     public QueueItem(DownloadRequest request, string title)
     {
@@ -134,6 +142,10 @@ internal sealed class QueueItem : INotifyPropertyChanged
     public string? Error { get => error; set => Set(ref error, value); }
     public string? FilePath { get => filePath; set { Set(ref filePath, value); OnChanged(nameof(CanShowFile)); } }
 
+    /// <summary>A finished file that is waiting for a folder where it can be saved.</summary>
+    public string? KeptPath { get => keptPath; set { Set(ref keptPath, value); OnChanged(nameof(IsKept)); } }
+    public bool IsKept => keptPath != null;
+
     public QueueState State
     {
         get => state;
@@ -153,6 +165,7 @@ internal sealed class QueueItem : INotifyPropertyChanged
         Cancellation.Dispose();
         Cancellation = new CancellationTokenSource();
         FilePath = null;
+        KeptPath = null;
         Percent = 0;
         IsIndeterminate = false;
         Status = "Queued";

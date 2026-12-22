@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace Mura_Converter;
 
@@ -9,10 +10,13 @@ namespace Mura_Converter;
 /// <param name="File">Its name inside the private folder.</param>
 /// <param name="Name">The final name without extension, relative to <paramref name="Folder"/>.</param>
 /// <param name="Provisional">Its name while it is copied to another drive, so a half copy can be recognized.</param>
-/// <param name="Record">For playlist items, the record to add them to, and the ids yt-dlp knows them by.</param>
-internal sealed record Delivery(string File, string Folder, string Name, string Provisional, string? Record, string[] Ids);
+/// <param name="Record">For playlist items, the record to add them to, and their place in the playlist.</param>
+internal sealed record Delivery(string File, string Folder, string Name, string Provisional, string? Record = null, PlaylistItem? Item = null);
 
-/// <summary>A file that a previous session left pending: either it is now in its folder, or Error says why not.</summary>
+/// <summary>
+/// A file that a previous session left pending: either it is now in its folder, or Error says why not.
+/// Without a folder, Path is that of a pending list that could not be read.
+/// </summary>
 internal sealed record Recovered(string Title, string Path, string Folder, string? Error);
 
 /// <summary>
@@ -24,6 +28,9 @@ internal sealed class Deliveries
 {
     internal const string JournalName = "undelivered.json";
     private static readonly HashSet<string> Kept = new(StringComparer.OrdinalIgnoreCase);
+    // Files that could not be delivered, and their size.
+    private static readonly Dictionary<string, long> Stuck = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly object Resolving = new();
 
     private readonly string staging;
     private readonly List<Delivery> pending;
@@ -42,10 +49,11 @@ internal sealed class Deliveries
 
     public string PathOf(Delivery delivery) => Path.Combine(staging, delivery.File);
 
-    public Delivery Add(string file, string folder, string name, string? record = null, string[]? ids = null)
+    private static string NewProvisional() => $"mura-{Guid.NewGuid():N}.part";
+
+    public Delivery Add(string file, string folder, string name, string? record = null, PlaylistItem? item = null)
     {
-        var delivery = new Delivery(Path.GetFileName(file), Path.GetFullPath(folder), name,
-            $"mura-{Guid.NewGuid():N}.part", record, ids ?? Array.Empty<string>());
+        var delivery = new Delivery(Path.GetFileName(file), Path.GetFullPath(folder), name, NewProvisional(), record, item);
         pending.Add(delivery);
         lock (Kept)
             Kept.Add(staging);
@@ -65,9 +73,11 @@ internal sealed class Deliveries
             {
                 var path = FileNames.MoveToFreeName(PathOf(delivery), delivery.Folder, delivery.Name, delivery.Provisional, closing);
                 pending.Remove(delivery);
-                if (delivery.Record != null && delivery.Ids.Length > 0)
-                    PlaylistRecord.Add(delivery.Record, delivery.Folder, delivery.Ids, path);
+                if (delivery is { Record: { } record, Item: { } item })
+                    PlaylistRecord.Add(record, item, path);
                 SaveJournal();
+                lock (Stuck)
+                    Stuck.Remove(PathOf(delivery));
                 return path;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && attempt < 4 && !FileNames.IsDiskFull(ex))
@@ -75,6 +85,23 @@ internal sealed class Deliveries
                 if (closing.WaitHandle.WaitOne(250 * attempt))
                     throw new OperationCanceledException(closing);
             }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                var file = new FileInfo(PathOf(delivery));
+                lock (Stuck)
+                    Stuck[file.FullName] = file.Exists ? file.Length : 0;
+                throw;
+            }
+        }
+    }
+
+    /// <summary>The size of the files that could not be delivered.</summary>
+    public static long StuckBytes
+    {
+        get
+        {
+            lock (Stuck)
+                return Stuck.Values.Sum();
         }
     }
 
@@ -120,6 +147,43 @@ internal sealed class Deliveries
         }
     }
 
+    /// <summary>Deletes a file that could not be delivered, because the user does not want it.</summary>
+    public static void Discard(string file) => Resolve(file, (deliveries, delivery) =>
+    {
+        File.Delete(file);
+        deliveries.pending.Remove(delivery);
+        deliveries.SaveJournal();
+        lock (Stuck)
+            Stuck.Remove(file);
+        return file;
+    });
+
+    /// <summary>
+    /// Sends a file that could not be delivered to another folder, and returns its final path. If it
+    /// fails too, that is the folder where the next session will try.
+    /// </summary>
+    public static string SendTo(string file, string folder, CancellationToken closing) => Resolve(file, (deliveries, delivery) =>
+    {
+        var moved = delivery with { Folder = Path.GetFullPath(folder), Provisional = NewProvisional(), Record = null, Item = null };
+        deliveries.pending[deliveries.pending.IndexOf(delivery)] = moved;
+        deliveries.SaveJournal();
+        return deliveries.Deliver(moved, closing);
+    });
+
+    private static string Resolve(string file, Func<Deliveries, Delivery, string> action)
+    {
+        lock (Resolving)
+        {
+            var staging = Path.GetDirectoryName(file)!;
+            var pending = ReadJournal(staging);
+            var deliveries = new Deliveries(staging, pending);
+            var result = action(deliveries, pending.Find(d => deliveries.PathOf(d) == file) ??
+                throw new FileNotFoundException("That download is not pending any more."));
+            deliveries.Clean();
+            return result;
+        }
+    }
+
     /// <summary>True if a private folder has finished files that did not reach their folder.</summary>
     public static bool HasPending(string staging)
     {
@@ -153,20 +217,19 @@ internal sealed class Deliveries
             List<Delivery> pending;
             try
             {
-                pending = (JsonSerializer.Deserialize<List<Delivery>>(File.ReadAllText(journal)) ?? new()).Where(IsValid).ToList();
+                pending = ReadJournal(staging);
             }
             catch (Exception ex)
             {
-                // Nothing is deleted: there may be finished files here.
+                // Nothing is touched: there may be finished files here.
                 ErrorLog.Write(ex);
-                result.Add(new Recovered("Unfinished downloads", staging, "", "The list of pending files could not be read."));
+                result.Add(new Recovered("Unfinished downloads", staging, "", "The list of pending files is damaged."));
                 continue;
             }
 
             var deliveries = new Deliveries(staging, pending);
             foreach (var delivery in pending.ToArray())
             {
-                DeleteHalfCopy(delivery);
                 var title = Path.GetFileName(delivery.Name);
                 if (!File.Exists(deliveries.PathOf(delivery)))
                 {
@@ -174,6 +237,7 @@ internal sealed class Deliveries
                     pending.Remove(delivery);
                     continue;
                 }
+                DeleteHalfCopy(delivery);
                 try
                 {
                     result.Add(new Recovered(title, deliveries.Deliver(delivery, closing), delivery.Folder, null));
@@ -193,16 +257,44 @@ internal sealed class Deliveries
         return result;
     }
 
-    private static bool IsValid(Delivery? d) =>
-        d is { File.Length: > 0, Folder: not null, Name.Length: > 0, Provisional: not null, Ids: not null } &&
-        Path.GetFileName(d.File) == d.File && Path.IsPathFullyQualified(d.Folder);
+    /// <summary>The pending files of a private folder. Throws unless all of the list is as Mura writes it.</summary>
+    private static List<Delivery> ReadJournal(string staging)
+    {
+        var pending = JsonSerializer.Deserialize<List<Delivery>>(File.ReadAllText(Path.Combine(staging, JournalName)));
+        return pending is { Count: > 0 } && pending.All(IsValid) &&
+               pending.DistinctBy(d => d.File, StringComparer.OrdinalIgnoreCase).Count() == pending.Count
+            ? pending
+            : throw new InvalidDataException($"The list of pending files in {staging} is damaged.");
+    }
+
+    /// <summary>
+    /// What the list says is used to delete and write files, so nothing is accepted that Mura would not
+    /// have written.
+    /// </summary>
+    internal static bool IsValid(Delivery? d)
+    {
+        try
+        {
+            return d is { File: not null, Folder: not null, Name: not null, Provisional: not null } &&
+                   Regex.IsMatch(d.File, @"\A(joined-)?[0-9]{5,}\.[A-Za-z0-9_-]{1,40}\z") &&
+                   Regex.IsMatch(d.Provisional, @"\Amura-[0-9a-f]{32}\.part\z") &&
+                   Path.IsPathFullyQualified(d.Folder) && Path.GetFullPath(d.Folder) == d.Folder &&
+                   !d.Folder.Split('\\', '/').Contains("..") && !d.Folder.StartsWith(@"\\.\") &&
+                   FileNames.IsName(d.Name) &&
+                   (d.Record == null || PlaylistRecord.IsRecordPath(d.Record)) &&
+                   (d.Item == null || PlaylistRecord.IsValid(d.Item));
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException)
+        {
+            return false;
+        }
+    }
 
     private static void DeleteHalfCopy(Delivery delivery)
     {
         try
         {
-            if (delivery.Provisional.StartsWith("mura-") && delivery.Provisional.EndsWith(".part"))
-                File.Delete(FileNames.ProvisionalPath(delivery.Folder, delivery.Name, delivery.Provisional));
+            File.Delete(FileNames.ProvisionalPath(delivery.Folder, delivery.Name, delivery.Provisional));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

@@ -11,14 +11,8 @@ namespace Mura_Converter;
 /// </summary>
 internal static class YtDlpService
 {
-    internal const string ProgressTag = "[P]";
-    internal const string TitleTag = "[T]";
-    internal const string FileTag = "[F]";
-    internal const string LinksTag = "[K]";
-    internal const string ListTag = "[L]";
-
-    /// <summary>File name of a show whose parts yt-dlp joined.</summary>
-    internal const string JoinedPrefix = "joined-";
+    // What each line for Mura on yt-dlp's output is about, after the tag of the session.
+    internal const char ProgressLine = 'P', StartLine = 'S', ConvertLine = 'C', EndLine = 'E';
 
     /// <summary>
     /// The text of the option to download everything behind a link. Only a link that says so is called
@@ -40,6 +34,7 @@ internal static class YtDlpService
     private static readonly string ToolsDir = Path.Combine(AppContext.BaseDirectory, "tools");
     private static readonly string YtDlpPath = Path.Combine(ToolsDir, "yt-dlp.exe");
     private static readonly string FfmpegPath = Path.Combine(ToolsDir, "ffmpeg.exe");
+    private static readonly string FfprobePath = Path.Combine(ToolsDir, "ffprobe.exe");
     // Partial downloads live here until they are finished and moved to the output folder.
     private static readonly string TempDir = Path.Combine(Path.GetTempPath(), "MuraConverter");
     // Where each running yt-dlp unpacks itself. The one of a preview may be there while the queue cleans.
@@ -281,6 +276,9 @@ internal static class YtDlpService
         // Off the UI thread: when Mura closes, the end of this must not need it.
         return await Task.Run(async () =>
         {
+            if (Deliveries.StuckBytes > DownloadSession.MaxStuckBytes)
+                throw new InvalidOperationException(
+                    $"Downloads that could not be saved take up {FormatBytes(Deliveries.StuckBytes)}. Save them in another folder or discard them, and retry.");
             Directory.CreateDirectory(request.OutputFolder);
             var (result, wholeShow) = await RunPassAsync(request, wholeShow: false, progress, cancellationToken, closing);
             if (wholeShow)
@@ -294,47 +292,53 @@ internal static class YtDlpService
         CancellationToken cancellationToken, CancellationToken closing)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        PlaylistPlan? plan = null;
+        if (request.WholePlaylist)
+        {
+            progress?.Report(new DownloadProgress("Reading the list", null, null, null));
+            plan = await ReadPlanAsync(request, cancellationToken);
+        }
+
         var staging = Path.Combine(TempDir, Guid.NewGuid().ToString("N")[..12]);
         Directory.CreateDirectory(staging);
-        var session = new DownloadSession(staging, request, progress, closing) { WholeShow = wholeShow };
+        var session = new DownloadSession(staging, request, progress, closing, plan) { WholeShow = wholeShow };
         try
         {
-            var args = BuildDownloadArgs(request, staging, wholeShow);
-            var alreadyThere = new Dictionary<string, string>();
-            if (request.WholePlaylist)
+            if (plan is { IsDone: true })
+                return (session.Result(0), false);
+
+            string? list = null;
+            if (plan?.List is { } entries)
             {
-                alreadyThere = PlaylistRecord.Read(PlaylistRecord.PathFor(request), request.OutputFolder);
-                var archive = Path.Combine(staging, "archive.txt");
-                await File.WriteAllLinesAsync(archive, alreadyThere.Keys, cancellationToken);
-                args.InsertRange(0, new[] { "--download-archive", archive });
+                list = Path.Combine(staging, "list.json");
+                await File.WriteAllTextAsync(list, entries.ToJsonString(), cancellationToken);
             }
 
             var exitCode = 0;
+            var stopped = false;
             using (var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, session.GivenUp))
             {
                 try
                 {
-                    exitCode = await RunAsync(args, session.OnLine, session.OnError, stop.Token);
+                    exitCode = await RunAsync(BuildDownloadArgs(request, staging, session.Tag, wholeShow, list), session.OnLine, session.OnError, stop.Token);
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
                     // Nothing can be saved any more: the result says so.
-                }
-                catch (OperationCanceledException) when (session.CoverTarget != null)
-                {
-                    // The audio was finished; only the cover was missing.
-                    session.Close(stopped: true);
-                    if (!session.HasSaved)
-                        throw;
-                    return (session.Result(exitCode, alreadyThere.Values), false);
+                    stopped = true;
                 }
                 catch (OperationCanceledException)
                 {
+                    // What was finished is saved, and it says so.
                     session.Close(stopped: true);
-                    throw;
+                    if (closing.IsCancellationRequested || !session.HasResult)
+                        throw;
+                    return (session.Result(exitCode, canceled: true), false);
                 }
             }
 
+            if (!stopped)
+                session.ReadToEnd();
             if (session.NeedsWholeShow)
                 return (null, true);
 
@@ -350,10 +354,10 @@ internal static class YtDlpService
                     // Canceling the cover keeps the audio, with the thumbnail.
                 }
             }
-            session.Close();
-            if (closing.IsCancellationRequested && !session.HasSaved)
+            session.Close(stopped);
+            if (closing.IsCancellationRequested && !session.HasResult)
                 throw new OperationCanceledException(closing);
-            return (session.Result(exitCode, alreadyThere.Values), false);
+            return (session.Result(exitCode), false);
         }
         finally
         {
@@ -361,18 +365,59 @@ internal static class YtDlpService
         }
     }
 
-    internal static JsonElement? ParseTagged(string line, string tag)
+    /// <summary>Null if the link can't be read this way: yt-dlp then gets the link, and nothing is skipped.</summary>
+    private static async Task<PlaylistPlan?> ReadPlanAsync(DownloadRequest request, CancellationToken cancellationToken)
     {
-        if (!line.StartsWith(tag, StringComparison.Ordinal))
-            return null;
         try
         {
-            using var doc = JsonDocument.Parse(RepairText(line[tag.Length..]));
+            var saved = PlaylistRecord.Read(PlaylistRecord.PathFor(request), request.OutputFolder);
+            return await PlaylistPlan.CreateAsync(request.Url, saved, async url =>
+            {
+                try
+                {
+                    return System.Text.Json.Nodes.JsonNode.Parse(await DumpJsonTextAsync(
+                        new[] { "--yes-playlist", "--flat-playlist" }, url, cancellationToken)) as System.Text.Json.Nodes.JsonObject;
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or JsonException)
+                {
+                    // The download itself will tell what is wrong.
+                    return null;
+                }
+            });
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            ErrorLog.Write(ex);
+            return null;
+        }
+    }
+
+    internal static JsonElement? ParseObject(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(RepairText(json));
             return doc.RootElement.ValueKind == JsonValueKind.Object ? doc.RootElement.Clone() : null;
         }
         catch (JsonException)
         {
             return null;
+        }
+    }
+
+    /// <summary>The types of a list's entries: null for a video. Those that failed are not there.</summary>
+    internal static List<string?> ParseTypes(string? json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(RepairText(json ?? ""));
+            return doc.RootElement.ValueKind == JsonValueKind.Array
+                ? doc.RootElement.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.Object).Select(e => GetString(e, "_type")).ToList()
+                : new();
+        }
+        catch (JsonException)
+        {
+            return new();
         }
     }
 
@@ -433,7 +478,9 @@ internal static class YtDlpService
     }
 
     /// <summary>The yt-dlp command line for one queued download.</summary>
-    internal static List<string> BuildDownloadArgs(DownloadRequest request, string staging, bool wholeShow = false)
+    /// <param name="tag">Starts every line that is for Mura.</param>
+    /// <param name="list">A file with the entries to download, instead of the link.</param>
+    internal static List<string> BuildDownloadArgs(DownloadRequest request, string staging, string tag, bool wholeShow = false, string? list = null)
     {
         var trimmed = request.TrimStart.HasValue || request.TrimEnd.HasValue;
         var args = new List<string>
@@ -442,8 +489,6 @@ internal static class YtDlpService
             "--ignore-errors",
             "--newline",
             "--no-simulate",
-            // --print silences the rest, and that is where yt-dlp says what kind of list it is in.
-            "--no-quiet",
             "--progress",
             "--encoding", "utf-8",
             "--ffmpeg-location", ToolsDir,
@@ -452,14 +497,18 @@ internal static class YtDlpService
             "--paths", staging,
             // One number per file, so two videos with the same title can't meet here. FileNames gives the real name.
             "--output", "%(autonumber)05d.%(ext)s",
-            "--output", "pl_video:" + JoinedPrefix + "%(autonumber)05d.%(ext)s",
+            // Mura joins the parts of a show: yt-dlp would delete them at once.
+            "--concat-playlist", "never",
             "--progress-template",
-            "download:" + ProgressTag + "%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s",
+            "download:" + tag + ProgressLine + "%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s",
             // As JSON: a line break in a title can't start a line of its own.
-            "--print", "before_dl:" + TitleTag + "%(.{title,playlist_id,playlist_index,n_entries})j",
-            "--print", "after_move:" + FileTag + "%(.{filepath,id,extractor_key,title,playlist_title,playlist_id,playlist_index})j",
-            "--print", "playlist:" + LinksTag + "%(entries.:._type)j",
-            "--print", "playlist:" + ListTag + "%(.{_type,title,playlist_count})j",
+            "--print", "before_dl:" + tag + StartLine + "%(.{title,playlist_autonumber,n_entries})j",
+            "--print", "post_process:" + tag + ConvertLine,
+            "--print", "after_video:" + tag + EndLine,
+            // What DownloadSession goes by.
+            "--print-to-file", "before_dl:" + DownloadSession.StartMark + "%(.{filename,id,extractor_key,title,original_url,playlist_title,playlist_id,playlist_index})j", DownloadSession.LogName,
+            "--print-to-file", "after_move:" + DownloadSession.FileMark + "%(.{filepath,id,extractor_key,title,original_url,playlist_title,playlist_id,playlist_index})j", DownloadSession.LogName,
+            "--print-to-file", "playlist:" + DownloadSession.ListMark + "%(.{_type,id,extractor_key,title,original_url,playlist_count,requested_entries})j\t%(entries.:.{_type,id})j", DownloadSession.LogName,
             "--embed-metadata",
         };
 
@@ -523,6 +572,12 @@ internal static class YtDlpService
             args.AddRange(new[] { "--download-sections", $"*{start.TotalSeconds.ToString(CultureInfo.InvariantCulture)}-{end}" });
             if (request.Kind == MediaKind.Video)
                 args.Add("--force-keyframes-at-cuts");
+        }
+
+        if (list != null)
+        {
+            args.AddRange(new[] { "--no-clean-info-json", "--load-info-json", list });
+            return args;
         }
 
         args.Add("--");
@@ -707,11 +762,67 @@ internal static class YtDlpService
         return args;
     }
 
-    private static async Task<int> RunFfmpegAsync(IEnumerable<string> arguments, CancellationToken cancellationToken)
+    /// <summary>
+    /// Joins the parts of a show without converting them. False if they are too different, or if the
+    /// result is shorter than they are. The parts are not touched.
+    /// </summary>
+    public static async Task<bool> JoinAsync(IReadOnlyList<string> parts, string output, CancellationToken cancellationToken)
+    {
+        var first = await ProbeAsync(parts[0], cancellationToken);
+        var (seconds, shortest) = (first.Seconds, first.Seconds);
+        foreach (var part in parts.Skip(1))
+        {
+            var next = await ProbeAsync(part, cancellationToken);
+            if (next.Streams != first.Streams)
+                return false;
+            seconds += next.Seconds;
+            shortest = Math.Min(shortest, next.Seconds);
+        }
+        if (shortest <= 0)
+            return false;
+
+        var list = output + ".txt";
+        await File.WriteAllLinesAsync(list, parts.Select(p => $"file '{p.Replace("'", @"'\''")}'"), cancellationToken);
+        var args = new List<string>
+        {
+            "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "concat", "-safe", "0", "-i", list,
+            "-map", "0", "-dn", "-ignore_unknown", "-c", "copy",
+        };
+        if (Path.GetExtension(output).ToLowerInvariant() is ".mp4" or ".mov" or ".m4a")
+            args.AddRange(new[] { "-c:s", "mov_text" });
+        args.Add(output);
+
+        return await RunFfmpegAsync(args, cancellationToken) == 0 && File.Exists(output) &&
+               // ffmpeg can leave out a part it can't read and still say that all went well.
+               (await ProbeAsync(output, cancellationToken)).Seconds > seconds - shortest / 2;
+    }
+
+    /// <summary>What has to be the same in all the parts of a show, and the duration (0 if it is not known).</summary>
+    private static async Task<(string Streams, double Seconds)> ProbeAsync(string path, CancellationToken cancellationToken)
+    {
+        var lines = new List<string>();
+        await RunToolAsync(FfprobePath, new[]
+        {
+            "-v", "error", "-show_entries", "stream=codec_name,width,height,sample_rate,channels:format=duration", "-of", "json", path,
+        }, lines, cancellationToken);
+        if (ParseObject(string.Concat(lines)) is not { } info || !info.TryGetProperty("streams", out var streams))
+            return ("", 0);
+
+        // The covers of audio files can have any size.
+        var text = string.Join('|', streams.EnumerateArray().Select(s =>
+            GetString(s, "codec_name") is "mjpeg" or "png" ? "cover" : s.GetRawText()));
+        var duration = info.TryGetProperty("format", out var format) ? GetString(format, "duration") : null;
+        return (text, double.TryParse(duration, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds) ? seconds : 0);
+    }
+
+    private static Task<int> RunFfmpegAsync(IEnumerable<string> arguments, CancellationToken cancellationToken) =>
+        RunToolAsync(FfmpegPath, arguments, null, cancellationToken);
+
+    private static async Task<int> RunToolAsync(string tool, IEnumerable<string> arguments, List<string>? output, CancellationToken cancellationToken)
     {
         var startInfo = new ProcessStartInfo
         {
-            FileName = FfmpegPath,
+            FileName = tool,
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardOutput = true,
@@ -721,7 +832,7 @@ internal static class YtDlpService
             startInfo.ArgumentList.Add(argument);
 
         using var process = Process.Start(startInfo)!;
-        _ = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
+        var text = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
         _ = process.StandardError.ReadToEndAsync(CancellationToken.None);
         try
         {
@@ -732,6 +843,7 @@ internal static class YtDlpService
             try { process.Kill(entireProcessTree: true); } catch { /* already gone */ }
             throw;
         }
+        output?.Add(await text);
         return process.ExitCode;
     }
 
@@ -833,6 +945,12 @@ internal static class YtDlpService
 
     private static async Task<JsonElement?> DumpJsonAsync(IEnumerable<string> extra, string url, CancellationToken cancellationToken)
     {
+        using var doc = JsonDocument.Parse(await DumpJsonTextAsync(extra, url, cancellationToken));
+        return doc.RootElement.Clone();
+    }
+
+    private static async Task<string> DumpJsonTextAsync(IEnumerable<string> extra, string url, CancellationToken cancellationToken)
+    {
         EnsureTools();
         var json = new StringBuilder();
         var errors = new StringBuilder();
@@ -845,8 +963,7 @@ internal static class YtDlpService
         if (exit != 0 || json.Length == 0)
             throw new InvalidOperationException(errors.ToString().Replace("ERROR:", "").Trim());
 
-        using var doc = JsonDocument.Parse(RepairText(json.ToString()));
-        return doc.RootElement.Clone();
+        return RepairText(json.ToString());
     }
 
     internal static string? GetString(JsonElement e, string name) =>

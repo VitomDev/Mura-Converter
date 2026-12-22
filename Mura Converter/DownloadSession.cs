@@ -1,10 +1,16 @@
 using System.IO;
+using System.Text;
 using System.Text.Json;
 
 namespace Mura_Converter;
 
 /// <summary>
-/// Follows what yt-dlp says during one download, and delivers each file as soon as it is finished.
+/// Follows one run of yt-dlp, and delivers each file as soon as it is finished.
+/// <para>
+/// yt-dlp writes down what it finishes in a file of the private folder. That file, and not what it
+/// says on screen, decides what is delivered: nothing is lost if Mura reads it late. yt-dlp never
+/// deletes nor joins what it downloaded; that is done here.
+/// </para>
 /// </summary>
 internal sealed class DownloadSession
 {
@@ -12,62 +18,63 @@ internal sealed class DownloadSession
     internal const int MaxPostItems = 20;
     // With the output folder gone, going on would only fill the system drive.
     private const int MaxFailedDeliveries = 3;
+    internal static long MaxStuckBytes = 5L * 1024 * 1024 * 1024;
 
-    /// <summary>A list being downloaded: a playlist, a post, or a show that comes in parts.</summary>
-    private sealed class ListState
-    {
-        public bool IsShow;
-        public string? Title;
-        /// <summary>How many entries yt-dlp set out to download.</summary>
-        public int? Entries;
-        public int Shows;
-        public int Skipped;
-        public List<FinishedFile> Parts = new();
-    }
+    /// <summary>Where yt-dlp writes down, in order, what it starts and finishes.</summary>
+    internal const string LogName = "finished.txt";
+    internal const string StartMark = "start ", FileMark = "file ", ListMark = "list ";
 
-    private sealed record FinishedFile(string Path, string? Title, string? Playlist, int? Index, string? Id);
+    // The files a download can leave when a step after it fails.
+    private static readonly string[] MediaExtensions =
+        { ".mp4", ".mkv", ".webm", ".mov", ".m4v", ".3gp", ".flv", ".avi", ".ts", ".mp3", ".m4a", ".opus", ".ogg", ".oga", ".aac", ".flac", ".wav", ".mka" };
+
+    /// <summary>A file of this run. ListId and ListTitle are those of the list it came in, if any.</summary>
+    private sealed record Item(string Path, string? Title, string? Id, string? Site, string? Url, string? ListId, string? ListTitle, int? Index);
 
     private readonly string staging;
     private readonly DownloadRequest request;
     private readonly IProgress<DownloadProgress>? progress;
     private readonly CancellationToken closing;
+    private readonly PlaylistPlan? plan;
     private readonly string? record;
     private readonly bool isAudio;
 
     // Files are delivered on yt-dlp's output thread; whoever ends the download waits for the one in course.
     private readonly object delivering = new();
-    private bool closed;
-
-    private readonly Stack<ListState> lists = new();
-    // A show whose parts yt-dlp is joining right now.
-    private ListState? joining;
-    private readonly List<string> errors = new();
+    private readonly Deliveries deliveries;
     private readonly CancellationTokenSource giveUp = new();
-    private Deliveries deliveries;
+    private bool closed;
+    private long read;
+
+    // Files of a list that may be a show in parts: it is only known when the list ends.
+    private readonly List<Item> waiting = new();
+    // By their name without extension.
+    private readonly Dictionary<string, Item> unfinished = new();
+    private readonly List<string> errors = new();
+    private readonly List<KeptFile> kept = new();
     private Delivery? waitingForCover;
     private string? lastPath;
-    private string? keptPath;
-    private string? keptError;
     private string? title;
     private string? counter;
     private string? note;
+    private int joined;
     private int saved;
-    private int skipped;
     private int total;
+    private int links;
+    private int beyondLimit;
     private int failedInARow;
     private int stream;
     private double lastPercent;
-    // In the list that is ending, and in all of them.
-    private int links;
-    private int linked;
-    private int beyondLimit;
+    private bool endedInShow;
 
-    public DownloadSession(string staging, DownloadRequest request, IProgress<DownloadProgress>? progress, CancellationToken closing)
+    public DownloadSession(string staging, DownloadRequest request, IProgress<DownloadProgress>? progress, CancellationToken closing,
+        PlaylistPlan? plan = null)
     {
         this.staging = staging;
         this.request = request;
         this.progress = progress;
         this.closing = closing;
+        this.plan = plan;
         deliveries = new Deliveries(staging);
         isAudio = request.Kind == MediaKind.Audio;
         record = request.WholePlaylist ? PlaylistRecord.PathFor(request) : null;
@@ -75,12 +82,22 @@ internal sealed class DownloadSession
                                      CoverStream: not null, CoverSeconds: not null };
     }
 
+    /// <summary>
+    /// Starts every line for Mura on yt-dlp's output. It changes each time, so a title can't imitate it.
+    /// The "#" keeps yt-dlp from taking a tag alone for the name of a field.
+    /// </summary>
+    public string Tag { get; } = $"mura#{Guid.NewGuid():N}#";
+
     /// <summary>The chosen frame replaces the thumbnail in the last file, so that one waits until yt-dlp ends.</summary>
     public bool ReplacesCover { get; }
 
-    /// <summary>
-    /// The link is one show in parts, and this pass left some of them out as if it were a list.
-    /// </summary>
+    /// <summary>This pass downloads all the parts of a show.</summary>
+    public bool WholeShow { get; init; }
+
+    /// <summary>Joins the parts of a show in a new file.</summary>
+    public Func<IReadOnlyList<string>, string, CancellationToken, Task<bool>> JoinParts { get; init; } = YtDlpService.JoinAsync;
+
+    /// <summary>The link is one show in parts, and this pass left some of them out as if it were a list.</summary>
     public bool NeedsWholeShow { get; private set; }
 
     /// <summary>Canceled when files can't be delivered any more.</summary>
@@ -88,7 +105,7 @@ internal sealed class DownloadSession
 
     public string? CoverTarget => waitingForCover is { } d ? deliveries.PathOf(d) : null;
 
-    // ---------- yt-dlp's output ----------
+    // ---------- yt-dlp's output: only for the progress ----------
 
     public void OnError(string line)
     {
@@ -104,45 +121,33 @@ internal sealed class DownloadSession
 
     public void OnLine(string line)
     {
-        if (line.StartsWith(YtDlpService.ProgressTag, StringComparison.Ordinal))
+        if (!line.StartsWith(Tag, StringComparison.Ordinal) || line.Length == Tag.Length)
+            return;
+        var text = line[(Tag.Length + 1)..];
+        switch (line[Tag.Length])
         {
-            var p = YtDlpService.ParseProgress(line[YtDlpService.ProgressTag.Length..]);
-            // Video downloads fetch video then audio: a drop in percent means the second stream started.
-            if (p.percent.HasValue && p.percent < lastPercent - 50)
-                stream++;
-            if (p.percent.HasValue)
-                lastPercent = p.percent.Value;
-            Report(!isAudio && stream > 0 ? "Downloading audio" : "Downloading", p.percent, p.detail);
+            case YtDlpService.ProgressLine:
+                var p = YtDlpService.ParseProgress(text);
+                // Video downloads fetch video then audio: a drop in percent means the second stream started.
+                if (p.percent.HasValue && p.percent < lastPercent - 50)
+                    stream++;
+                if (p.percent.HasValue)
+                    lastPercent = p.percent.Value;
+                Report(!isAudio && stream > 0 ? "Downloading audio" : "Downloading", p.percent, p.detail);
+                break;
+            case YtDlpService.StartLine:
+                Read();
+                if (YtDlpService.ParseObject(text) is { } start)
+                    OnStart(start);
+                break;
+            case YtDlpService.ConvertLine:
+                Report(isAudio ? $"Converting to {request.AudioFormat.ToString().ToUpperInvariant()}" : "Finishing the video", null, null);
+                break;
+            case YtDlpService.EndLine:
+                Read();
+                break;
         }
-        else if (YtDlpService.ParseTagged(line, YtDlpService.TitleTag) is { } start)
-            OnStart(start);
-        else if (YtDlpService.ParseTagged(line, YtDlpService.FileTag) is { } file)
-            OnFile(file);
-        else if (After(line, YtDlpService.LinksTag) is { } types)
-            // The types of a list's entries: those still "url" or "url_transparent" were left alone.
-            links = types.Split("\"url").Length - 1;
-        else if (YtDlpService.ParseTagged(line, YtDlpService.ListTag) is { } list)
-            OnListEnd(list);
-        else if (After(line, "[download] Downloading playlist: ") is { } playlist)
-            lists.Push(new ListState { Title = playlist });
-        else if (After(line, "[download] Downloading multi_video: ") is { } show)
-            lists.Push(new ListState { Title = show, IsShow = true });
-        else if (After(line, "[download] Finished downloading playlist: ") != null)
-            FinishShow();
-        else if (line.EndsWith(" has already been recorded in the archive", StringComparison.Ordinal))
-        {
-            if (lists.TryPeek(out var current))
-                current.Skipped++;
-        }
-        else if (line.StartsWith("[Merger]") || line.StartsWith("[ExtractAudio]") ||
-                 line.StartsWith("[VideoRemuxer]") || line.StartsWith("[EmbedThumbnail]"))
-            Report(isAudio ? $"Converting to {request.AudioFormat.ToString().ToUpperInvariant()}" : "Merging video and audio", null, null);
-        else if (line.StartsWith("[Concat]"))
-            Report("Joining the parts", null, null);
     }
-
-    private static string? After(string line, string start) =>
-        line.StartsWith(start, StringComparison.Ordinal) ? line[start.Length..] : null;
 
     private void Report(string stage, double? percent, string? detail) =>
         progress?.Report(new DownloadProgress(counter + stage, percent, detail, title));
@@ -150,116 +155,194 @@ internal sealed class DownloadSession
     private void OnStart(JsonElement start)
     {
         title = YtDlpService.GetString(start, "title");
-        var index = YtDlpService.GetInt(start, "playlist_index");
+        var number = YtDlpService.GetInt(start, "playlist_autonumber");
         var count = YtDlpService.GetInt(start, "n_entries");
-        counter = index.HasValue && count.HasValue ? $"{index}/{count} · " : null;
-        if (count.HasValue && lists.TryPeek(out var current))
-            current.Entries = count;
+        counter = number.HasValue && count.HasValue ? $"{number}/{count} · " : null;
         stream = 0;
         lastPercent = 0;
         Report("Downloading", 0, null);
     }
 
-    private void OnFile(JsonElement file)
-    {
-        var path = YtDlpService.GetString(file, "filepath");
-        // Only files yt-dlp has just written in this download's own folder.
-        if (path == null || !YtDlpService.IsInside(path, staging) || !File.Exists(path))
-            return;
+    // ---------- What yt-dlp wrote down ----------
 
-        var finished = new FinishedFile(path, YtDlpService.GetString(file, "title"),
-            YtDlpService.GetString(file, "playlist_title") ?? YtDlpService.GetString(file, "playlist_id"),
-            YtDlpService.GetInt(file, "playlist_index"),
-            PlaylistRecord.IdOf(YtDlpService.GetString(file, "extractor_key"), YtDlpService.GetString(file, "id")));
-        // yt-dlp still needs the parts of a show, to join them.
-        if (lists.TryPeek(out var current) && current.IsShow)
-            current.Parts.Add(finished);
-        else
-            Finish(path, FileNames.For(request, finished.Title, finished.Playlist, finished.Index), finished.Id);
-    }
+    /// <summary>Call it when yt-dlp has ended, before looking at NeedsWholeShow or CoverTarget.</summary>
+    public void ReadToEnd() => Read();
 
-    private void OnListEnd(JsonElement info)
-    {
-        var list = lists.Count > 0 ? lists.Pop() : new ListState();
-        list.IsShow = YtDlpService.GetString(info, "_type") == "multi_video";
-        list.Title = YtDlpService.GetString(info, "title") ?? list.Title;
-        var count = YtDlpService.GetInt(info, "playlist_count") ?? 0;
-
-        if (list.IsShow)
-        {
-            if (lists.TryPeek(out var parent))
-                parent.Shows++;
-            else
-                total++;
-            if (!request.WholePlaylist && !WholeShow && (links > 0 || count > MaxPostItems))
-                NeedsWholeShow = true;
-            else if (list.Parts.Count > 0)
-                joining = list;
-            else if (list.Skipped > 0)
-                skipped++;
-            return;
-        }
-
-        skipped += list.Skipped;
-        // yt-dlp's playlist_count also counts videos that YouTube hides, so it is not used for the total.
-        total += list.Entries ?? list.Shows + list.Skipped + links;
-        if (!request.WholePlaylist)
-        {
-            linked += links;
-            beyondLimit = Math.Max(beyondLimit, count - MaxPostItems);
-        }
-    }
-
-    /// <summary>This pass downloads all the parts of a show.</summary>
-    public bool WholeShow { get; init; }
-
-    private void FinishShow()
-    {
-        if (joining is not { } show)
-            return;
-        joining = null;
-
-        // yt-dlp deletes the parts once they are joined.
-        var joined = Directory.GetFiles(staging, YtDlpService.JoinedPrefix + "*").FirstOrDefault();
-        var parent = lists.TryPeek(out var outer) ? outer.Title : null;
-        if (joined != null && !show.Parts.Any(p => File.Exists(p.Path)))
-        {
-            var name = FileNames.For(request with { WholePlaylist = request.WholePlaylist && parent != null }, show.Title, parent, null);
-            Finish(joined, name, show.Parts.Select(p => p.Id).ToArray());
-            return;
-        }
-
-        if (joined != null)
-        {
-            try { File.Delete(joined); } catch { /* deleted with the folder */ }
-        }
-        note = $"The parts of “{show.Title}” could not be joined, so they were saved one by one.";
-        var before = saved;
-        foreach (var part in show.Parts.Where(p => File.Exists(p.Path)))
-            Finish(part.Path, FileNames.For(request with { WholePlaylist = true }, part.Title, show.Title, part.Index));
-        // One show, however many files.
-        saved = Math.Min(saved, before + 1);
-    }
-
-    // ---------- Delivery ----------
-
-    private void Finish(string path, string name, params string?[] ids)
+    /// <summary>Handles what is new in yt-dlp's list of finished files.</summary>
+    private void Read()
     {
         lock (delivering)
         {
             if (closed)
                 return;
-            var delivery = deliveries.Add(path, request.OutputFolder, name, record, ids.OfType<string>().ToArray());
-            if (!ReplacesCover)
+            foreach (var line in ReadNewLines())
             {
-                Deliver(delivery);
-                return;
+                if (line.StartsWith(StartMark, StringComparison.Ordinal))
+                {
+                    if (ReadItem(line[StartMark.Length..], "filename") is { } item)
+                        unfinished[Path.GetFileNameWithoutExtension(item.Path)] = item;
+                }
+                else if (line.StartsWith(FileMark, StringComparison.Ordinal))
+                {
+                    if (ReadItem(line[FileMark.Length..], "filepath") is { } item)
+                    {
+                        unfinished.Remove(Path.GetFileNameWithoutExtension(item.Path));
+                        OnFile(item);
+                    }
+                }
+                else if (line.StartsWith(ListMark, StringComparison.Ordinal))
+                {
+                    var parts = line[ListMark.Length..].Split('\t');
+                    if (YtDlpService.ParseObject(parts[0]) is { } list)
+                        OnListEnd(list, YtDlpService.ParseTypes(parts.ElementAtOrDefault(1)));
+                }
             }
-            // Only the last file gets the cover, as there may be several in a post.
-            if (waitingForCover != null)
-                Deliver(waitingForCover);
-            waitingForCover = delivery;
         }
+    }
+
+    private List<string> ReadNewLines()
+    {
+        var path = Path.Combine(staging, LogName);
+        if (!File.Exists(path))
+            return new();
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        file.Position = read;
+        var bytes = new byte[file.Length - read];
+        file.ReadExactly(bytes);
+        // The last line may still be half written.
+        var end = Array.LastIndexOf(bytes, (byte)'\n') + 1;
+        read += end;
+        return Encoding.UTF8.GetString(bytes, 0, end).Split('\n', StringSplitOptions.RemoveEmptyEntries).ToList();
+    }
+
+    private Item? ReadItem(string json, string pathField)
+    {
+        if (YtDlpService.ParseObject(json) is not { } info || YtDlpService.GetString(info, pathField) is not { } path)
+            return null;
+        // Only files in this download's own folder.
+        if (!YtDlpService.IsInside(path, staging))
+        {
+            AddError("yt-dlp saved a file outside its folder: " + path);
+            return null;
+        }
+        string? Text(string name) => YtDlpService.GetString(info, name);
+        return new Item(path, Text("title"), Text("id"), Text("extractor_key"), Text("original_url"),
+            Text("playlist_id"), Text("playlist_title"), YtDlpService.GetInt(info, "playlist_index"));
+    }
+
+    private void OnFile(Item item)
+    {
+        if (!File.Exists(item.Path))
+            AddError($"“{item.Title}” disappeared before it could be saved.");
+        else if (item.ListId == null && item.ListTitle == null || plan?.IsPlaylist(item.ListId, item.ListTitle) == true)
+            Finish(item);
+        else
+            waiting.Add(item);
+    }
+
+    private void OnListEnd(JsonElement list, IReadOnlyList<string?> types)
+    {
+        var id = YtDlpService.GetString(list, "id");
+        var listTitle = YtDlpService.GetString(list, "title");
+        var url = YtDlpService.GetString(list, "original_url");
+        // Without requested_entries it was the whole list. Failed entries count here, but have no type.
+        var all = YtDlpService.GetInt(list, "playlist_count") ?? 0;
+        var count = list.TryGetProperty("requested_entries", out var requested) && requested.ValueKind == JsonValueKind.Array
+            ? requested.GetArrayLength() : all;
+        var linked = types.Count(t => t is "url" or "url_transparent");
+        var items = waiting.Where(i => i.ListId == id && i.ListTitle == listTitle).ToList();
+        waiting.RemoveAll(items.Contains);
+
+        endedInShow = YtDlpService.GetString(list, "_type") == "multi_video";
+        if (endedInShow)
+        {
+            if (!request.WholePlaylist && !WholeShow && (linked > 0 || all > MaxPostItems))
+                NeedsWholeShow = true;
+            else if (items.Count > 0)
+                FinishShow(items, listTitle ?? id, items.Count == count,
+                    PlaceOf(url) is { } place ? PlaylistRecord.ItemFor(place.List, YtDlpService.GetString(list, "extractor_key"), id, url, place.Index) : null, url);
+            return;
+        }
+
+        foreach (var item in items)
+            Finish(item);
+        // The lists inside this one count their own entries.
+        total += count - types.Count(t => t == "playlist");
+        if (!request.WholePlaylist)
+        {
+            links += linked;
+            beyondLimit += Math.Max(all - MaxPostItems, 0);
+        }
+        if (record != null && url != null && PlaceOf(url) != null)
+            PlaylistRecord.AddList(record, url);
+    }
+
+    private (string? List, string? Title, int Index)? PlaceOf(string? url) => plan?.Find(url);
+
+    private void FinishShow(List<Item> parts, string? show, bool complete, PlaylistItem? place, string? url)
+    {
+        var parent = request.WholePlaylist ? PlaceOf(url)?.Title ?? plan?.Title : null;
+        var file = complete ? Join(parts) : null;
+        if (file != null)
+        {
+            Finish(file, FileNames.For(request with { WholePlaylist = parent != null }, show, parent, PlaceOf(url)?.Index), place);
+            return;
+        }
+
+        note = $"The parts of “{show}” could not be joined, so they were saved one by one.";
+        var before = saved;
+        for (var i = 0; i < parts.Count; i++)
+        {
+            // With a part missing the show is not noted as saved: next time it is downloaded again.
+            Finish(parts[i].Path, FileNames.For(request with { WholePlaylist = true }, parts[i].Title, show, parts[i].Index),
+                complete && place != null ? place with { Part = i + 1, Parts = parts.Count } : null);
+        }
+        // One show, however many files.
+        saved = Math.Min(saved, before + 1);
+    }
+
+    /// <summary>Joins the parts in a new file and leaves them where they are. Null if it can't be done well.</summary>
+    private string? Join(List<Item> parts)
+    {
+        if (parts.Count == 1)
+            return parts[0].Path;
+        Report("Joining the parts", null, null);
+        try
+        {
+            var extension = parts.Select(p => Path.GetExtension(p.Path)).Distinct().ToArray() is [var only] ? only : ".mkv";
+            var output = Path.Combine(staging, $"joined-{++joined:00000}{extension}");
+            return JoinParts(parts.Select(p => p.Path).ToList(), output, closing).GetAwaiter().GetResult() ? output : null;
+        }
+        catch (OperationCanceledException)
+        {
+            // Mura is closing: the parts are left for the next session.
+            return null;
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.Write(ex);
+            return null;
+        }
+    }
+
+    // ---------- Delivery ----------
+
+    private void Finish(Item item) =>
+        Finish(item.Path, FileNames.For(request, item.Title, item.ListTitle ?? item.ListId, item.Index),
+            PlaylistRecord.ItemFor(item.ListId, item.Site, item.Id, item.Url, item.Index));
+
+    private void Finish(string path, string name, PlaylistItem? place)
+    {
+        var delivery = deliveries.Add(path, request.OutputFolder, name, record, place);
+        if (!ReplacesCover)
+        {
+            Deliver(delivery);
+            return;
+        }
+        // Only the last file gets the cover, as there may be several in a post.
+        if (waitingForCover != null)
+            Deliver(waitingForCover);
+        waitingForCover = delivery;
     }
 
     private void Deliver(Delivery delivery)
@@ -278,16 +361,16 @@ internal sealed class DownloadSession
         catch (Exception ex)
         {
             ErrorLog.Write(ex);
-            keptPath = deliveries.PathOf(delivery);
-            keptError = ex.Message;
+            kept.Add(new KeptFile(deliveries.PathOf(delivery), ex.Message, Path.GetFileName(delivery.Name)));
             AddError(ex.Message);
-            if (++failedInARow >= MaxFailedDeliveries)
+            if (++failedInARow >= MaxFailedDeliveries || Deliveries.StuckBytes > MaxStuckBytes)
                 giveUp.Cancel();
         }
     }
 
     /// <summary>
-    /// After yt-dlp ends, or is stopped: waits for the file being delivered, and delivers what was finished.
+    /// After yt-dlp ends, or is stopped: waits for the file being delivered, and delivers everything
+    /// that was finished. When unsure of what a file is, it is saved as it is.
     /// </summary>
     public void Close(bool stopped = false)
     {
@@ -295,9 +378,14 @@ internal sealed class DownloadSession
         {
             if (closed)
                 return;
-            // Its last line may be missing. If it was stopped, the show may be half joined.
-            if (!stopped)
-                FinishShow();
+            Read();
+            if (!NeedsWholeShow)
+            {
+                foreach (var item in waiting)
+                    Finish(item);
+                if (!stopped)
+                    FinishUnconverted();
+            }
             if (waitingForCover is { } delivery)
             {
                 waitingForCover = null;
@@ -307,28 +395,58 @@ internal sealed class DownloadSession
         }
     }
 
+    /// <summary>
+    /// Downloads whose last step failed, such as converting them or adding the thumbnail: yt-dlp leaves
+    /// the file as it came.
+    /// </summary>
+    private void FinishUnconverted()
+    {
+        foreach (var (name, item) in unfinished)
+        {
+            var files = Directory.GetFiles(staging, name + ".*")
+                .Where(f => Path.GetFileNameWithoutExtension(f) == name && MediaExtensions.Contains(Path.GetExtension(f).ToLowerInvariant()))
+                // If the conversion stopped halfway, the original is the good one.
+                .OrderBy(f => isAudio && Path.GetExtension(f).Equals("." + request.AudioFormat, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (files.Count == 0)
+                continue;
+            note = $"The last step of “{item.Title}” failed, so it was saved as it was downloaded.";
+            Finish(files[0], FileNames.For(request, item.Title, item.ListTitle ?? item.ListId, item.Index), null);
+        }
+    }
+
     public void Clean()
     {
-        lock (delivering)
-            closed = true;
+        // Whatever happened, what was finished is saved first.
+        try
+        {
+            Close(stopped: true);
+        }
+        catch (Exception ex)
+        {
+            // Nothing is deleted without knowing what it is.
+            ErrorLog.Write(ex);
+            return;
+        }
         deliveries.Clean();
     }
 
-    public bool HasSaved => saved > 0;
+    public bool HasResult => saved > 0 || kept.Count > 0;
 
     /// <summary>What to tell the user. Throws the first error if nothing was saved.</summary>
-    public DownloadResult Result(int exitCode, IEnumerable<string> alreadyThere)
+    public DownloadResult Result(int exitCode, bool canceled = false)
     {
-        if (beyondLimit > 0)
-            total += beyondLimit;
-        if (linked + beyondLimit > 0)
-            note = YtDlpService.LeftOut(request.Url, linked + beyondLimit, nothingSaved: saved == 0);
+        var skipped = plan?.Skipped ?? 0;
+        // The places of what was already there are in yt-dlp's list, but empty. A show alone is one item.
+        var count = total + beyondLimit - (plan?.Removed ?? 0) + (endedInShow ? 1 : 0);
+        if (links + beyondLimit > 0)
+            note = YtDlpService.LeftOut(request.Url, links + beyondLimit, nothingSaved: saved == 0);
 
-        if (saved == 0 && keptPath == null && skipped == 0)
-            throw new InvalidOperationException(errors.Count > 0 ? errors[0] : note ?? $"yt-dlp exited with code {exitCode}.");
+        if (!HasResult && skipped == 0)
+            throw new InvalidOperationException(errors.Count > 0 ? errors[0] : note ?? (exitCode == 0
+                ? "There was nothing to download at this link." : $"yt-dlp exited with code {exitCode}."));
 
-        return new DownloadResult(lastPath ?? keptPath ?? alreadyThere.FirstOrDefault() ?? "", saved,
-            Math.Max(total - skipped, saved + (saved == 0 && keptPath != null ? 1 : 0)), errors, skipped, note,
-            keptPath == null ? null : new KeptFile(keptPath, keptError!));
+        return new DownloadResult(lastPath ?? kept.LastOrDefault()?.Path ?? plan?.SavedFile ?? "", saved,
+            Math.Max(count, saved + kept.Count), errors, skipped, note, kept, canceled);
     }
 }

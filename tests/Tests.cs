@@ -27,7 +27,7 @@ static DownloadRequest Request(
     TimeSpan? end = null) =>
     new("https://www.youtube.com/watch?v=abc", kind, audio, video, quality, playlist, start, end, @"C:\Downloads\Mura");
 
-static List<string> Args(DownloadRequest request) => YtDlpService.BuildDownloadArgs(request, @"C:\Temp\job");
+static List<string> Args(DownloadRequest request) => YtDlpService.BuildDownloadArgs(request, @"C:\Temp\job", "mura#1#");
 
 // A folder of its own for the tests that write files, deleted at the end.
 var scratch = Path.Combine(Path.GetTempPath(), "MuraTests-" + Guid.NewGuid().ToString("N"));
@@ -45,30 +45,56 @@ ErrorLog.LogPath = Path.Combine(scratch, "error.log");
 static string Move(string source, string folder, string name) =>
     FileNames.MoveToFreeName(source, folder, name, "mura-test.part", CancellationToken.None);
 
-// A download in its own folders, told what yt-dlp would print.
-(DownloadSession Session, string Staging, string Output) NewSession(DownloadRequest request, bool wholeShow = false, CancellationToken closing = default)
+// A download in its own folders, told what yt-dlp would write down. Its parts are joined as text.
+(DownloadSession Session, string Staging, string Output) NewSession(DownloadRequest request, bool wholeShow = false,
+    PlaylistPlan? plan = null, Func<IReadOnlyList<string>, string, CancellationToken, Task<bool>>? join = null)
 {
     var root = Path.Combine(scratch, Guid.NewGuid().ToString("N"));
     var staging = Directory.CreateDirectory(Path.Combine(root, "job")).FullName;
     var output = Path.Combine(root, "out");
-    return (new DownloadSession(staging, request with { OutputFolder = output }, null, closing) { WholeShow = wholeShow }, staging, output);
+    return (new DownloadSession(staging, request with { OutputFolder = output }, null, CancellationToken.None, plan)
+    {
+        WholeShow = wholeShow,
+        JoinParts = join ?? (async (parts, file, cancel) =>
+        {
+            await File.WriteAllTextAsync(file, string.Join('+', parts.Select(File.ReadAllText)), cancel);
+            return true;
+        }),
+    }, staging, output);
 }
 
 static string Json(object value) => System.Text.Json.JsonSerializer.Serialize(value);
 
-static void Finished(DownloadSession session, string staging, string file, string title, int? index = null, int? count = null, string list = "Mix")
+static void Log(string staging, string mark, object value, string more = "") =>
+    File.AppendAllText(Path.Combine(staging, DownloadSession.LogName), mark + Json(value) + more + "\r\n");
+
+static void Started(string staging, string file, string title, int? index, string? list) =>
+    Log(staging, DownloadSession.StartMark, new { filename = Path.Combine(staging, file), title, playlist_title = list, playlist_id = list, playlist_index = index });
+
+static void WriteFile(string staging, string file, string title, int? index, string? list, string? url = null)
 {
-    session.OnLine("[T]" + Json(new { title, playlist_id = list, playlist_index = index, n_entries = count }));
+    Started(staging, file, title, index, list);
     var path = Path.Combine(staging, file);
     File.WriteAllText(path, title);
-    session.OnLine("[F]" + Json(new { filepath = path, id = title, extractor_key = "Site", title, playlist_title = list, playlist_index = index }));
+    Log(staging, DownloadSession.FileMark, new { filepath = path, id = title, extractor_key = "Site", title, original_url = url, playlist_title = list, playlist_id = list, playlist_index = index });
 }
 
-static void ListEnd(DownloadSession session, string type, string title, int count, string types = "[]")
+static void WriteList(string staging, string type, string title, int count, string types = "[]", string? url = null) =>
+    Log(staging, DownloadSession.ListMark, new { _type = type, id = title, extractor_key = "Site", title, original_url = url, playlist_count = count }, "\t" + types);
+
+static void Finished(DownloadSession session, string staging, string file, string title, int? index = null, int? count = null, string? list = "Mix", string? url = null)
 {
-    session.OnLine("[K]" + types);
-    session.OnLine("[L]" + Json(new { _type = type, title, playlist_count = count }));
+    session.OnLine(session.Tag + "S" + Json(new { title, playlist_autonumber = index, n_entries = count }));
+    WriteFile(staging, file, title, index, list, url);
+    session.OnLine(session.Tag + "E");
 }
+
+static void ListEnd(DownloadSession _, string staging, string type, string title, int count, string types = "[]", string? url = null) =>
+    WriteList(staging, type, title, count, types, url);
+
+static PlaylistPlan Plan(string list, SavedItems? saved = null, params (string Url, string List)[] others) =>
+    PlaylistPlan.CreateAsync("", saved ?? new SavedItems(), url => Task.FromResult(
+        System.Text.Json.Nodes.JsonNode.Parse(url == "" ? list : others.FirstOrDefault(o => o.Url == url).List ?? "null") as System.Text.Json.Nodes.JsonObject)).Result!;
 
 string[] Files(string folder) => Directory.Exists(folder)
     ? Directory.GetFiles(folder, "*", SearchOption.AllDirectories).Select(f => Path.GetRelativePath(folder, f)).Order(StringComparer.Ordinal).ToArray()
@@ -421,7 +447,7 @@ Test("Half an emoji is replaced and whole ones stay", () =>
     Equal("""{"a":"\ud83d\udc4d"}""", YtDlpService.RepairText("""{"a":"\ud83d\udc4d"}"""), "whole");
     Equal("""{"a":"\ufffd\ud83d\udc4d"}""", YtDlpService.RepairText("""{"a":"\ud83d\ud83d\udc4d"}"""), "half and whole");
     Equal("""{"a":"\\ud83d"}""", YtDlpService.RepairText("""{"a":"\\ud83d"}"""), "a written backslash");
-    Equal("x\uFFFD y", YtDlpService.GetString(YtDlpService.ParseTagged("""[T]{"title":"x\ud83d y"}""", "[T]")!.Value, "title"), "read");
+    Equal("x\uFFFD y", YtDlpService.GetString(YtDlpService.ParseObject("""{"title":"x\ud83d y"}""")!.Value, "title"), "read");
     Equal("x\uFFFD", FileNames.For(Request(), "x\ud83d", null, null), "file name");
 });
 
@@ -435,111 +461,166 @@ Test("An exception while reading yt-dlp's output is an error of the download, no
     Check(File.ReadAllText(ErrorLog.LogPath).Contains("broken"), "logged");
 });
 
-// ---------- Downloads, from what yt-dlp prints ----------
+// ---------- Downloads, from what yt-dlp writes down ----------
+
+Test("A single video is delivered at once", () =>
+{
+    var (session, staging, output) = NewSession(Request());
+    Finished(session, staging, "00001.mp4", "Clip", list: null);
+    Equal("Clip.mp4", string.Join('|', Files(output)), "at once");
+    session.Close();
+    Check(session.Result(0) is { Saved: 1, Total: 1 } result && result.IsComplete(false), "complete");
+});
 
 Test("A post delivers each of its videos", () =>
 {
     var (session, staging, output) = NewSession(Request());
-    session.OnLine("[download] Downloading playlist: Post");
-    Finished(session, staging, "1.mp4", "Clip", 1, 2);
-    Equal("Clip.mp4", string.Join('|', Files(output)), "at once");
-    Finished(session, staging, "2.mp4", "Clip", 2, 2);
-    ListEnd(session, "playlist", "Post", 2);
+    Finished(session, staging, "00001.mp4", "Clip", 1, 2);
+    Finished(session, staging, "00002.mp4", "Clip", 2, 2);
+    ListEnd(session, staging, "playlist", "Mix", 2);
     session.Close();
-    var result = session.Result(0, Array.Empty<string>());
+    var result = session.Result(0);
     Equal("Clip (2).mp4|Clip.mp4", string.Join('|', Files(output)), "files");
     Check(result is { Saved: 2, Total: 2 } && result.IsComplete(false), "complete");
     session.Clean();
     Check(!Directory.Exists(staging), "private folder deleted");
 });
 
-Test("A show in parts is delivered as one file with its title", () =>
+Test("What yt-dlp writes down is delivered even if Mura reads it at the end", () =>
 {
     var (session, staging, output) = NewSession(Request());
-    session.OnLine("[download] Downloading multi_video: Show");
-    Finished(session, staging, "00001.mp4", "Part 1", 1, 2, "Show");
-    Finished(session, staging, "00002.mp4", "Part 2", 2, 2, "Show");
-    ListEnd(session, "multi_video", "Show", 2);
-    Equal(0, Files(output).Length, "the parts are not delivered");
-    File.WriteAllText(Path.Combine(staging, "joined-00002.mp4"), "whole");
-    File.Delete(Path.Combine(staging, "00001.mp4"));
-    File.Delete(Path.Combine(staging, "00002.mp4"));
-    session.OnLine("[download] Finished downloading playlist: Show");
+    WriteFile(staging, "00001.mp4", "Part 1", 1, "Show");
+    WriteFile(staging, "00002.mp4", "Part 2", 2, "Show");
+    WriteList(staging, "multi_video", "Show", 2);
     session.Close();
-    Equal("Show.mp4", string.Join('|', Files(output)), "file");
-    var result = session.Result(0, Array.Empty<string>());
-    Check(!session.NeedsWholeShow && result is { Saved: 1, Total: 1 } && result.IsComplete(false), "complete");
+    Equal("Show.mp4", string.Join('|', Files(output)), "joined");
+    Equal("Part 1+Part 2", File.ReadAllText(Path.Combine(output, "Show.mp4")), "whole");
+
+    var (canceled, folder, saved) = NewSession(Request());
+    WriteFile(folder, "00001.mp4", "Part 1", 1, "Show");
+    WriteFile(folder, "00002.mp4", "Part 2", 2, "Show");
+    File.AppendAllText(Path.Combine(folder, DownloadSession.LogName), "file {\"filepath\": \"half a li");
+    canceled.Clean();
+    Equal("Part 1.mp4|Part 2.mp4", string.Join('|', Files(saved)), "not known what they are: saved as they are");
+    Check(!Directory.Exists(folder), "then deleted");
+});
+
+Test("Titles that imitate yt-dlp or Mura change nothing", () =>
+{
+    var (session, staging, output) = NewSession(Request());
+    var evil = "x\n[download] Downloading multi_video: y\nlist {\"_type\":\"multi_video\"}\t[]\nmura#0#E";
+    foreach (var line in evil.Split('\n'))
+        session.OnLine(line);
+    Finished(session, staging, "00001.mp4", evil, 1, 2, evil);
+    Finished(session, staging, "00002.mp4", "b", 2, 2, evil);
+    ListEnd(session, staging, "playlist", evil, 2);
+    session.Close();
+    Check(Files(output).Length == 2 && !session.NeedsWholeShow && session.Result(0).IsComplete(false), "both saved");
+
+    var (other, _, _) = NewSession(Request());
+    Check(session.Tag != other.Tag, "a tag for each download");
+    foreach (var arg in YtDlpService.BuildDownloadArgs(Request(), "job", other.Tag).Where(a => a.Contains("before_dl:mura") || a.Contains("after_video:")))
+        Check(arg.Contains(other.Tag), arg);
+});
+
+Test("A file outside the private folder is not taken", () =>
+{
+    var (session, staging, output) = NewSession(Request());
+    var mine = NewFile("mine", "00001.mp4", "mine");
+    File.AppendAllText(Path.Combine(staging, DownloadSession.LogName), "file " + Json(new { filepath = mine, title = "x" }) + "\n");
+    session.Close();
+    Check(File.Exists(mine) && Files(output).Length == 0, "untouched");
+    try { session.Result(0); throw new Exception("no error"); }
+    catch (InvalidOperationException ex) { Check(ex.Message.Contains("outside"), "told"); }
+});
+
+Test("Two shows in a row keep their own names, even if one can't be delivered", () =>
+{
+    var (session, staging, output) = NewSession(Request(playlist: true), plan: Plan("""
+        {"_type": "playlist", "id": "Season", "title": "Season", "entries": [
+          {"_type": "url", "url": "https://x/A"}, {"_type": "url", "url": "https://x/B"}]}
+        """));
+    WriteFile(staging, "00001.mp4", "a1", 1, "A");
+    WriteFile(staging, "00002.mp4", "a2", 2, "A");
+    WriteList(staging, "multi_video", "A", 2, url: "https://x/A");
+    // Something in the way of its folder.
+    Directory.CreateDirectory(output);
+    File.WriteAllText(Path.Combine(output, "Season"), "");
+    session.OnLine(session.Tag + "E");
+    File.Delete(Path.Combine(output, "Season"));
+    WriteFile(staging, "00003.mp4", "b1", 1, "B");
+    WriteFile(staging, "00004.mp4", "b2", 2, "B");
+    WriteList(staging, "multi_video", "B", 2, url: "https://x/B");
+    WriteList(staging, "playlist", "Season", 2, """[{"_type":"multi_video"},{"_type":"multi_video"}]""");
+    session.Close();
+    Equal(@"Season\002 - B.mp4", string.Join('|', Files(output)), "the second one");
+    Equal("b1+b2", File.ReadAllText(Path.Combine(output, "Season", "002 - B.mp4")), "with its own parts");
+    var result = session.Result(0);
+    Check(result is { Saved: 1, Total: 2, Kept: [{ Title: "001 - A" } kept] } && File.ReadAllText(kept.Path) == "a1+a2", "the first one is kept");
+    session.Clean();
+    Check(File.Exists(result.Kept[0].Path), "and stays");
+    Deliveries.Discard(result.Kept[0].Path);
+    Check(!Directory.Exists(staging), "until it is discarded");
 });
 
 Test("Parts that can't be joined are kept, and it says so", () =>
 {
-    var (session, staging, output) = NewSession(Request());
-    session.OnLine("[download] Downloading multi_video: Show");
+    var (session, staging, output) = NewSession(Request(), join: (_, output, _) =>
+    {
+        File.WriteAllText(output, "half");
+        return Task.FromResult(false);
+    });
     Finished(session, staging, "00001.mp4", "Part 1", 1, 2, "Show");
     Finished(session, staging, "00002.mp4", "Part 2", 2, 2, "Show");
-    ListEnd(session, "multi_video", "Show", 2);
-    File.WriteAllText(Path.Combine(staging, "joined-00002.mp4"), "half");
-    session.OnLine("[download] Finished downloading playlist: Show");
+    ListEnd(session, staging, "multi_video", "Show", 2);
     session.Close();
     Equal(@"Show\001 - Part 1.mp4|Show\002 - Part 2.mp4", string.Join('|', Files(output)), "parts");
-    var result = session.Result(1, Array.Empty<string>());
-    Check(!result.IsComplete(false) && result.Detail(false)!.Contains("could not be joined"), "told");
+    var result = session.Result(1);
+    Check(result is { Saved: 1, Total: 1 } && !result.IsComplete(false) && result.Detail(false)!.Contains("could not be joined"), "told");
+
+    var (missing, folder, saved) = NewSession(Request(), join: (_, _, _) => throw new Exception("must not be tried"));
+    Finished(missing, folder, "00001.mp4", "Part 1", 1, 3, "Show");
+    Finished(missing, folder, "00003.mp4", "Part 3", 3, 3, "Show");
+    ListEnd(missing, folder, "multi_video", "Show", 3);
+    missing.Close();
+    Equal(@"Show\001 - Part 1.mp4|Show\003 - Part 3.mp4", string.Join('|', Files(saved)), "one part failed");
 });
 
 Test("A show whose parts are links, or are many, needs a pass of its own", () =>
 {
-    var (links, _, _) = NewSession(Request());
-    links.OnLine("[download] Downloading multi_video: Show");
-    ListEnd(links, "multi_video", "Show", 3, """["url", "url", "url"]""");
+    var (links, a, _) = NewSession(Request());
+    ListEnd(links, a, "multi_video", "Show", 3, """[{"_type":"url"},{"_type":"url"},{"_type":"url"}]""");
+    links.ReadToEnd();
     Check(links.NeedsWholeShow, "links");
 
-    var (many, _, _) = NewSession(Request());
-    many.OnLine("[download] Downloading multi_video: Show");
-    ListEnd(many, "multi_video", "Show", 30);
+    var (many, b, _) = NewSession(Request());
+    ListEnd(many, b, "multi_video", "Show", 30);
+    many.ReadToEnd();
     Check(many.NeedsWholeShow, "more than a post");
 
-    var (second, _, _) = NewSession(Request(), wholeShow: true);
-    second.OnLine("[download] Downloading multi_video: Show");
-    ListEnd(second, "multi_video", "Show", 30);
+    var (second, c, _) = NewSession(Request(), wholeShow: true);
+    ListEnd(second, c, "multi_video", "Show", 30);
+    second.ReadToEnd();
     Check(!second.NeedsWholeShow, "only once");
-    Check(!YtDlpService.BuildDownloadArgs(Request(), "job", wholeShow: true).Contains("--flat-playlist"), "its links are followed");
-});
-
-Test("A show inside a playlist counts as one item, next to the others", () =>
-{
-    var (session, staging, output) = NewSession(Request(playlist: true));
-    session.OnLine("[download] Downloading playlist: Mix");
-    Finished(session, staging, "00001.mp4", "Song", 1, 2);
-    session.OnLine("[download] Downloading multi_video: Show");
-    Finished(session, staging, "00002.mp4", "Part 1", 1, 1, "Show");
-    ListEnd(session, "multi_video", "Show", 1);
-    File.Move(Path.Combine(staging, "00002.mp4"), Path.Combine(staging, "joined-00002.mp4"));
-    session.OnLine("[download] Finished downloading playlist: Show");
-    ListEnd(session, "playlist", "Mix", 2);
-    session.OnLine("[download] Finished downloading playlist: Mix");
-    session.Close();
-    Equal(@"Mix\001 - Song.mp4|Mix\Show.mp4", string.Join('|', Files(output)), "files");
-    Check(session.Result(0, Array.Empty<string>()) is { Saved: 2, Total: 2 }, "count");
+    Check(!YtDlpService.BuildDownloadArgs(Request(), "job", "tag", wholeShow: true).Contains("--flat-playlist"), "its links are followed");
 });
 
 Test("What is left out is counted, and says how to get it", () =>
 {
     var (post, staging, _) = NewSession(Request() with { Url = "https://example.com/post" });
-    post.OnLine("[download] Downloading playlist: Post");
-    Finished(post, staging, "1.mp4", "Clip", 1, 2);
-    ListEnd(post, "playlist", "Post", 2, """["url_transparent"]""");
+    Finished(post, staging, "00001.mp4", "Clip", 1, 2);
+    ListEnd(post, staging, "playlist", "Mix", 2, """[{"id":"a"},{"_type":"url_transparent"}]""");
     post.Close();
-    var result = post.Result(0, Array.Empty<string>());
+    var result = post.Result(0);
     Equal("Saved 1 of 2", result.Status(false), "status");
     Equal("1 more video from this link was left out. Paste the link in Mura and tick “Download all its videos”.", result.Detail(false), "detail");
 
-    var (page, _, _) = NewSession(Request() with { Url = "https://example.com/news" });
-    page.OnLine("[download] Downloading playlist: News");
-    ListEnd(page, "playlist", "News", 3, """["url", "url", "url"]""");
+    var (page, folder, _) = NewSession(Request() with { Url = "https://example.com/news" });
+    ListEnd(page, folder, "playlist", "News", 3, """[{"_type":"url"},{"_type":"url"},{"_type":"url"}]""");
     page.Close();
     try
     {
-        page.Result(0, Array.Empty<string>());
+        page.Result(0);
         throw new Exception("nothing was saved");
     }
     catch (InvalidOperationException ex)
@@ -549,15 +630,32 @@ Test("What is left out is counted, and says how to get it", () =>
     Check(YtDlpService.LeftOut("https://www.youtube.com/playlist?list=PL1", 9, nothingSaved: true).StartsWith("This link is a playlist. "), "playlist");
 });
 
-Test("Canceling while the cover is added keeps the audio", () =>
+Test("Canceling keeps what was finished, and says so", () =>
 {
     var stream = new PreviewStream("https://x/v", new Dictionary<string, string>());
     var (session, staging, output) = NewSession(Request(MediaKind.Audio) with { CoverStream = stream, CoverSeconds = 1 });
-    Finished(session, staging, "1.mp3", "Song");
-    Check(session.CoverTarget == Path.Combine(staging, "1.mp3") && Files(output).Length == 0, "waits for its cover");
+    Finished(session, staging, "00001.mp3", "Song", list: null);
+    Check(session.CoverTarget == Path.Combine(staging, "00001.mp3") && Files(output).Length == 0, "waits for its cover");
     session.Close(stopped: true);
     Equal("Song.mp3", string.Join('|', Files(output)), "delivered");
-    Check(session.HasSaved, "saved");
+    var result = session.Result(0, canceled: true);
+    Equal("Canceled · 1 already saved | Song.mp3", $"{result.Status(false)} | {result.Detail(false)}", "told");
+    Check(!result.IsComplete(false), "not complete");
+});
+
+Test("If the last step fails, the download is saved as it came", () =>
+{
+    var (session, staging, output) = NewSession(Request(MediaKind.Audio));
+    Started(staging, "00001.webm", "Song", null, null);
+    File.WriteAllText(Path.Combine(staging, "00001.webm"), "whole");
+    File.WriteAllText(Path.Combine(staging, "00001.mp3"), "ha");
+    File.WriteAllText(Path.Combine(staging, "00001.jpg"), "picture");
+    Started(staging, "00002.webm", "Other", null, null);
+    File.WriteAllText(Path.Combine(staging, "00002.webm.part"), "half");
+    session.OnError("ERROR: Postprocessing: audio conversion failed");
+    session.Close();
+    Equal("Song.webm", string.Join('|', Files(output)), "the original, and no half download");
+    Check(session.Result(1).Detail(false)!.Contains("as it was downloaded"), "told");
 });
 
 Test("A download that can't be delivered stays, is told, and is delivered by the next session", () =>
@@ -566,15 +664,16 @@ Test("A download that can't be delivered stays, is told, and is delivered by the
     var staging = Directory.CreateDirectory(Path.Combine(temp, "job")).FullName;
     var blocked = NewFile("blocked", "out", "a file where the folder should be");
     var session = new DownloadSession(staging, Request() with { OutputFolder = blocked }, null, CancellationToken.None);
-    Finished(session, staging, "1.mp4", "Clip");
+    Finished(session, staging, "00001.mp4", "Clip", list: null);
     File.WriteAllText(Path.Combine(staging, "junk.part"), "x");
     session.Close();
-    var result = session.Result(0, Array.Empty<string>());
-    var kept = Path.Combine(staging, "1.mp4");
+    var result = session.Result(0);
+    var kept = Path.Combine(staging, "00001.mp4");
     Equal("Could not save it", result.Status(false), "status");
-    Check(result.Kept?.Path == kept && result.Path == kept && result.Detail(false)!.Contains(kept), "where it is");
+    Check(result.Kept.Single().Path == kept && result.Path == kept && result.Detail(false)!.Contains(kept), "where it is");
+    Check(Deliveries.StuckBytes >= 4, "its size counts");
     session.Clean();
-    Equal("1.mp4|" + Deliveries.JournalName, string.Join('|', Files(staging)), "only what matters");
+    Equal("00001.mp4|" + Deliveries.JournalName, string.Join('|', Files(staging)), "only what matters");
     Check(Deliveries.HasPending(staging), "protected from the cleanup");
 
     // The next session: the folder is back.
@@ -589,61 +688,205 @@ Test("A download that can't be delivered stays, is told, and is delivered by the
     Check(!Directory.Exists(Path.Combine(next, "job2")), "then deleted");
 });
 
-Test("Recovery deletes half copies, ignores what arrived and never deletes what it can't read", () =>
+Test("A pending download can go to another folder or be discarded", () =>
 {
-    var temp = Path.Combine(scratch, "temp3");
-    var output = Directory.CreateDirectory(Path.Combine(scratch, "recovered")).FullName;
-    string Journal(string file, string provisional) =>
-        Json(new[] { new { File = file, Folder = output, Name = "Clip", Provisional = provisional, Record = (string?)null, Ids = Array.Empty<string>() } });
-    NewFile("temp3/a", "1.mp4", "whole");
-    NewFile("temp3/a", Deliveries.JournalName, Journal("1.mp4", "mura-1.part"));
-    File.WriteAllText(Path.Combine(output, "mura-1.part"), "wh");
-    NewFile("temp3/b", Deliveries.JournalName, Journal("gone.mp4", "mura-2.part"));
-    NewFile("temp3/c", "3.mp4", "whole");
-    NewFile("temp3/c", Deliveries.JournalName, "[{");
-    NewFile("temp3/d", "4.mp4", "unfinished");
-    var mine = NewFile("temp3/e", "secret.txt", "x");
-    NewFile("temp3/e", Deliveries.JournalName, Journal(@"..\d\4.mp4", "Clip.mp4"));
+    string Kept(string name)
+    {
+        var blocked = NewFile(name, "out", "x");
+        var staging = Directory.CreateDirectory(Path.Combine(scratch, name, "job")).FullName;
+        var session = new DownloadSession(staging, Request() with { OutputFolder = blocked }, null, CancellationToken.None);
+        Finished(session, staging, "00001.mp4", "Clip", list: null);
+        session.Clean();
+        return session.Result(0).Kept.Single().Path;
+    }
 
-    var result = Deliveries.Recover(temp, CancellationToken.None);
-    Equal("Clip.mp4", string.Join('|', Files(output)), "one whole file and no half copies");
-    Check(result.Count == 2 && result.Count(r => r.Error != null) == 1, "one delivered, one unreadable");
-    Check(File.Exists(Path.Combine(temp, "c", "3.mp4")), "unreadable list: nothing deleted");
-    Check(!Directory.Exists(Path.Combine(temp, "b")), "nothing pending");
-    Check(File.Exists(Path.Combine(temp, "d", "4.mp4")), "no list: not its business");
+    var before = Deliveries.StuckBytes;
+    var first = Kept("send");
+    var other = NewFile("send/other", "Clip.mp4", "mine");
+    Equal(before + 4, Deliveries.StuckBytes, "counted");
+    try { Deliveries.SendTo(first, other, CancellationToken.None); throw new Exception("a file is no folder"); }
+    catch (IOException) { }
+    Check(File.Exists(first) && Deliveries.HasPending(Path.GetDirectoryName(first)!), "still there after failing");
+    Equal(Path.Combine(scratch, "send", "other", "Clip (2).mp4"), Deliveries.SendTo(first, Path.GetDirectoryName(other)!, CancellationToken.None), "sent");
+    Equal("mine", File.ReadAllText(other), "nothing replaced");
+    Check(!Directory.Exists(Path.GetDirectoryName(first)), "private folder deleted");
+
+    var second = Kept("discard");
+    Deliveries.Discard(second);
+    Check(!Directory.Exists(Path.GetDirectoryName(second)), "discarded");
+    Equal(before, Deliveries.StuckBytes, "not counted any more");
 });
 
-Test("After several failed deliveries the playlist stops", () =>
+Test("Recovery deletes half copies, ignores what arrived and never touches a damaged list", () =>
 {
-    var blocked = NewFile("blocked2", "out", "x");
-    var (_, staging, _) = NewSession(Request());
-    var session = new DownloadSession(staging, Request(playlist: true) with { OutputFolder = blocked }, null, CancellationToken.None);
-    session.OnLine("[download] Downloading playlist: Mix");
+    var output = Directory.CreateDirectory(Path.Combine(scratch, "recovered")).FullName;
+    string Half(char c) => "mura-" + new string(c, 32) + ".part";
+    Delivery Good(string file, char c = 'a') => new(file, output, "Clip", Half(c));
+    NewFile("temp3/a", "00001.mp4", "whole");
+    NewFile("temp3/a", Deliveries.JournalName, Json(new[] { Good("00001.mp4") }));
+    File.WriteAllText(Path.Combine(output, Half('a')), "wh");
+    NewFile("temp3/b", Deliveries.JournalName, Json(new[] { Good("00002.mp4", 'b') }));
+    NewFile("temp3/d", "00004.mp4", "unfinished");
+
+    var record = Path.Combine(PlaylistRecord.Dir, new string('A', 32) + ".txt");
+    Check(Deliveries.IsValid(Good("joined-00001.mp4") with { Name = @"Mix\001 - Clip", Record = record }), "a good one");
+    // One bad line spoils the list, even next to a good one.
+    var victim = NewFile("victim", "mura-x.part", "mine");
+    var bad = new Dictionary<string, string>
+    {
+        ["not json"] = "[{",
+        ["empty"] = "[]",
+        ["null"] = "null",
+        ["nothing in it"] = "[null]",
+        ["twice"] = Json(new[] { Good("00001.mp4"), Good("00001.mp4", 'b') }),
+        ["file elsewhere"] = Json(new[] { Good("00001.mp4"), Good(@"..\d\00004.mp4", 'c') }),
+        ["the list itself"] = Json(new[] { Good(Deliveries.JournalName) }),
+        ["short provisional"] = Json(new[] { Good("00001.mp4") with { Provisional = "mura-x.part" } }),
+        ["provisional elsewhere"] = Json(new[] { Good("00001.mp4") with { Provisional = @"..\victim\mura-x.part" } }),
+        ["relative folder"] = Json(new[] { Good("00001.mp4") with { Folder = "recovered" } }),
+        ["drive folder"] = Json(new[] { Good("00001.mp4") with { Folder = @"\recovered" } }),
+        ["folder with .."] = Json(new[] { Good("00001.mp4") with { Folder = output + @"\..\victim" } }),
+        ["name with .."] = Json(new[] { Good("00001.mp4") with { Name = @"..\victim\Clip" } }),
+        ["absolute name"] = Json(new[] { Good("00001.mp4") with { Name = @"C:\Clip" } }),
+        ["record elsewhere"] = Json(new[] { Good("00001.mp4") with { Record = victim } }),
+        ["record with .."] = Json(new[] { Good("00001.mp4") with { Record = Path.Combine(PlaylistRecord.Dir, "..", new string('A', 32) + ".txt") } }),
+        ["bad item"] = Json(new[] { Good("00001.mp4") with { Item = new PlaylistItem("a", "b", "c", "d", 1, 3, 2) } }),
+    };
+    foreach (var (name, journal) in bad)
+    {
+        NewFile("temp3/bad " + name.Replace(".", "x"), "00001.mp4", "whole");
+        NewFile("temp3/bad " + name.Replace(".", "x"), Deliveries.JournalName, journal);
+    }
+
+    var result = Deliveries.Recover(Path.Combine(scratch, "temp3"), CancellationToken.None);
+    Equal("Clip.mp4", string.Join('|', Files(output)), "one whole file and no half copies");
+    Equal(1, result.Count(r => r.Error == null), "delivered");
+    Equal(bad.Count, result.Count(r => r is { Error: not null, Folder: "" }), "each damaged list is told");
+    foreach (var (name, journal) in bad)
+    {
+        var folder = Path.Combine(scratch, "temp3", "bad " + name.Replace(".", "x"));
+        Check(File.Exists(Path.Combine(folder, "00001.mp4")) && File.ReadAllText(Path.Combine(folder, Deliveries.JournalName)) == journal, name);
+    }
+    Equal("mine", File.ReadAllText(victim), "other files");
+    Check(!Directory.Exists(Path.Combine(scratch, "temp3", "b")), "nothing pending");
+    Check(File.Exists(Path.Combine(scratch, "temp3", "d", "00004.mp4")), "no list: not its business");
+});
+
+Test("After several failed deliveries, or too much waiting, the playlist stops", () =>
+{
+    DownloadSession Blocked(string name, out string staging)
+    {
+        staging = NewSession(Request()).Staging;
+        return new DownloadSession(staging, Request() with { OutputFolder = NewFile(name, "out", "x") }, null, CancellationToken.None);
+    }
+
+    var session = Blocked("blocked2", out var staging);
     for (var i = 1; i <= 3; i++)
     {
         Check(!session.GivenUp.IsCancellationRequested, "not yet");
-        Finished(session, staging, i + ".mp4", "Song " + i, i, 100);
+        Finished(session, staging, $"0000{i}.mp4", "Song " + i, list: null);
     }
     Check(session.GivenUp.IsCancellationRequested, "given up");
     Equal(3, Files(staging).Count(f => f.EndsWith(".mp4")), "all kept");
+
+    var limit = DownloadSession.MaxStuckBytes;
+    DownloadSession.MaxStuckBytes = Deliveries.StuckBytes + 3;
+    try
+    {
+        var full = Blocked("blocked3", out var folder);
+        Finished(full, folder, "00001.mp4", "Long", list: null);
+        Check(full.GivenUp.IsCancellationRequested, "too much");
+    }
+    finally
+    {
+        DownloadSession.MaxStuckBytes = limit;
+    }
 });
 
 // ---------- What a playlist already has ----------
 
-Test("A repeated playlist skips only the files that are still there", () =>
+Test("Repeating a playlist only skips the same entry of the same list while its file is there", () =>
 {
     var output = Path.Combine(scratch, "again");
-    var request = Request(playlist: true) with { OutputFolder = output };
-    var record = PlaylistRecord.PathFor(request);
+    var record = PlaylistRecord.PathFor(Request(playlist: true) with { OutputFolder = output });
     var a = NewFile("again/Mix", "001 - a.mp4", "aaa");
     var b = NewFile("again/Mix", "002 - b.mp4", "bbb");
-    PlaylistRecord.Add(record, output, new[] { "site a" }, a);
-    PlaylistRecord.Add(record, output, new[] { "site b", "site b2" }, b);
-    Equal("site a|site b|site b2", string.Join('|', PlaylistRecord.Read(record, output).Keys), "all");
+    PlaylistRecord.Add(record, PlaylistRecord.ItemFor("L", "Site", "a", "https://x/a", 1)!, a);
+    PlaylistRecord.Add(record, PlaylistRecord.ItemFor("L", "Site", "b", "https://x/b", 2)!, b);
+    var saved = PlaylistRecord.Read(record, output);
+    Equal(a, saved.Find("L", "https://x/a", "a", 1), "there");
+    Equal(a, saved.Find("L", "https://x/a", null, 1), "the list gives no id");
+    Check(saved.Find("Other", "https://x/a", "a", 1) == null, "another list");
+    Check(saved.Find("L", "https://x/a2", "a", 1) == null, "same id, another link");
+    Check(saved.Find("L", "https://x/a", "a2", 1) == null, "same link, another id");
+    Check(saved.Find("L", "https://x/a", "a", 2) == null, "twice in the list and only one file");
+
     File.AppendAllText(a, "changed");
-    Equal("site b|site b2", string.Join('|', PlaylistRecord.Read(record, output).Keys), "another size");
     File.Delete(b);
-    Equal(0, PlaylistRecord.Read(record, output).Count, "deleted");
+    saved = PlaylistRecord.Read(record, output);
+    Check(saved.Find("L", "https://x/a", "a", 1) == null && saved.Find("L", "https://x/b", "b", 1) == null, "changed or deleted");
+
+    Check(PlaylistRecord.ItemFor("L", "Generic", "audio", "https://x/1/audio.mp3", 1) == null, "generic ids are not ids");
+    Check(PlaylistRecord.ItemFor("L", "Site", "a", null, 1) == null && PlaylistRecord.ItemFor(null, "Site", "a", "u", 1) == null &&
+          PlaylistRecord.ItemFor("L", "Site", "", "u", 1) == null && PlaylistRecord.ItemFor("L", "Site", "a", "u", null) == null, "something missing");
+});
+
+Test("A show saved in parts is there only if all its parts are", () =>
+{
+    var output = Path.Combine(scratch, "parts");
+    var record = PlaylistRecord.PathFor(Request(playlist: true) with { OutputFolder = output });
+    var item = PlaylistRecord.ItemFor("L", "Site", "s", "https://x/s", 3)! with { Parts = 2 };
+    PlaylistRecord.Add(record, item, NewFile("parts", "1.mp4", "1"));
+    Check(PlaylistRecord.Read(record, output).Find("L", "https://x/s", null, 1) == null, "one of two");
+    var second = NewFile("parts", "2.mp4", "2");
+    PlaylistRecord.Add(record, item with { Part = 2 }, second);
+    Check(PlaylistRecord.Read(record, output).Find("L", "https://x/s", null, 1) != null, "both");
+    File.Delete(second);
+    Check(PlaylistRecord.Read(record, output).Find("L", "https://x/s", null, 1) == null, "one deleted");
+});
+
+Test("The plan of a playlist leaves empty places, and looks inside its lists", () =>
+{
+    const string top = """
+        {"_type": "playlist", "id": "T", "title": "Top", "entries": [
+          {"_type": "url", "url": "https://x/a", "id": "a"},
+          {"_type": "url", "url": "https://x/b", "id": "b"},
+          {"_type": "url", "url": "https://x/a", "id": "a"},
+          {"_type": "url", "url": "https://x/list"},
+          {"_type": "url", "url": "https://x/done", "ie_key": "YoutubeTab"}]}
+        """;
+    const string list = """{"_type": "playlist", "id": "I", "title": "Inner", "entries": [{"_type": "url", "url": "https://x/a", "id": "a"}, {"_type": "url", "url": "https://x/c"}]}""";
+    const string done = """{"_type": "playlist", "id": "D", "title": "Done", "entries": [{"_type": "url", "url": "https://x/d"}, {"_type": "url", "url": "https://x/e"}]}""";
+    var saved = new SavedItems();
+    void Save(string from, string id, int index) => saved.Add(new PlaylistItem(from, "Site", id, "https://x/" + id, index), id + ".mp4");
+    Save("T", "b", 2);
+    Save("T", "a", 1);
+    Save("D", "d", 1);
+    Save("D", "e", 2);
+    saved.AddList("https://x/list");
+
+    var plan = Plan(top, saved, ("https://x/list", list), ("https://x/done", done));
+    var entries = plan.List!["entries"]!.AsArray();
+    Check(entries[0] != null && entries[1] == null && entries[2] != null, "b is there; a should be twice");
+    Check(entries[3]!["entries"]!.AsArray().Count == 2, "a is in another list");
+    Check(entries[4] == null, "a whole list");
+    Check(plan is { Skipped: 3, Removed: 2, IsDone: false, Title: "Top" }, "count");
+    Check(plan.IsPlaylist("T", "Top") && plan.IsPlaylist("I", "Inner") && !plan.IsPlaylist("X", "Show"), "known lists");
+    Equal(("I", "Inner", 2), plan.Find("https://x/c")!.Value, "place");
+
+    Save("T", "a", 3);
+    Check(Plan(top.Replace("https://x/list", "https://x/b").Replace("https://x/done", "https://x/a"), saved) is { IsDone: false }, "more times than files");
+    var all = Plan("""{"_type": "playlist", "id": "D", "title": "Done", "entries": [{"_type": "url", "url": "https://x/d"}, {"_type": "url", "url": "https://x/e"}]}""", saved);
+    Check(all is { IsDone: true, Skipped: 2 } && all.SavedFile == "d.mp4", "nothing new");
+});
+
+Test("Lists that bring their videos inside, videos and shows are left to yt-dlp", () =>
+{
+    var post = Plan("""{"_type": "playlist", "id": "P", "title": "Post", "entries": [{"id": "a", "formats": []}, {"_type": "url", "url": "https://x/b"}]}""");
+    Check(post is { List: null, IsDone: false } && post.IsPlaylist("P", "Post"), "post");
+    Check(Plan("""{"_type": "multi_video", "id": "S", "title": "Show", "entries": [{"_type": "url", "url": "https://x/b"}]}""") is { List: null, Title: null } show &&
+          !show.IsPlaylist("S", "Show"), "show");
+    Check(Plan("""{"id": "v", "title": "Video"}""") is { List: null, Title: null }, "video");
 });
 
 Test("Other options, folder or link have their own record", () =>
@@ -662,8 +905,7 @@ Test("Other options, folder or link have their own record", () =>
     }.Select(PlaylistRecord.PathFor).ToArray();
     Equal(records.Length, records.Distinct().Count(), "different");
     Equal(records[0], PlaylistRecord.PathFor(request with { OutputFolder = @"c:\downloads\mura" }), "same folder in Windows");
-    Equal("youtube aBc", PlaylistRecord.IdOf("Youtube", "aBc"), "id");
-    Check(PlaylistRecord.IdOf("Youtube", "a\nb") == null && PlaylistRecord.IdOf(null, "a") == null && PlaylistRecord.IdOf("X", "") == null, "not usable");
+    Check(records.All(PlaylistRecord.IsRecordPath), "recognized");
 });
 
 Test("A damaged record only means downloading again, and its size has a limit", () =>
@@ -671,45 +913,45 @@ Test("A damaged record only means downloading again, and its size has a limit", 
     var output = Path.Combine(scratch, "damaged");
     var good = NewFile("damaged", "a.mp4", "aaa");
     var outside = NewFile("elsewhere", "b.mp4", "bbb");
-    var record = NewFile("records", "damaged.txt", $"\0\0garbage\nsite x\t3\nsite y\tNaN\t{good}\nsite z\t-3\t{good}\nsite o\t3\t{outside}\nsite a\t3\t{good}\nsite c\t3\t{good[..^3]}");
-    Equal("site a", string.Join('|', PlaylistRecord.Read(record, output).Keys), "the good line");
-    PlaylistRecord.Add(record, output, new[] { "site n" }, good);
-    Equal("site a|site n", string.Join('|', PlaylistRecord.Read(record, output).Keys), "goes on");
-    Check(!File.Exists(record + ".tmp"), "no temporary file");
+    PlaylistItem Item(string id) => new("L", "Site", id, id, 1);
+    string Line(string id, long size, string? path) => Json(new { Item = Item(id), Size = size, Path = path });
+    var record = NewFile("records", "damaged.txt", string.Join('\n', "\0\0garbage", "site a\t3\t" + good, "null", "[]", "{}",
+        Json(new { Item = new { List = "L" }, Size = 3, Path = good }), Line("w", 3, null), Line("z", -3, good), Line("o", 3, outside), Line("a", 3, good), Line("c", 3, good)[..^5]));
+    PlaylistRecord.Add(record, Item("n"), good);
+    var saved = PlaylistRecord.Read(record, output);
+    Equal("a|n", string.Join('|', new[] { "a", "c", "n", "o", "w", "z" }.Where(id => saved.Find("L", id, id, 1) != null)), "the good lines, and it goes on");
 
-    File.WriteAllLines(record, Enumerable.Range(0, 12_000).Select(i => $"site {i}\t3\t{good}"));
-    PlaylistRecord.Add(record, output, new[] { "site new" }, good);
-    var lines = File.ReadAllLines(record);
-    Check(lines.Length == 10_000 && lines[^1].StartsWith("site new\t"), "the newest stay");
-
-    File.WriteAllText(record, new string('x', 9 * 1024 * 1024));
-    Equal(0, PlaylistRecord.Read(record, output).Count, "too big");
+    File.WriteAllLines(record, Enumerable.Range(0, 60_000).Select(i => Line(i.ToString(), 3, good)));
+    PlaylistRecord.Add(record, Item("new"), good);
+    var lines = File.ReadAllLines(record).Where(l => l.Length > 0).ToArray();
+    Check(lines.Length == 10_001 && lines[^1].Contains("\"new\""), "the newest stay");
     for (var i = 0; i < 210; i++)
-        PlaylistRecord.Add(Path.Combine(scratch, "many", i + ".txt"), output, new[] { "site a" }, good);
+        PlaylistRecord.Add(Path.Combine(scratch, "many", i + ".txt"), Item("a"), good);
     Equal(200, Directory.GetFiles(Path.Combine(scratch, "many")).Length, "records");
 });
 
 Test("The result tells how many were skipped", () =>
 {
-    var (session, staging, output) = NewSession(Request(playlist: true));
-    session.OnLine("[download] Downloading playlist: Mix");
-    session.OnLine("[download] a: Song a has already been recorded in the archive");
-    Finished(session, staging, "1.mp4", "b", 2, 3);
-    session.OnLine("[download] c: Song c has already been recorded in the archive");
-    ListEnd(session, "playlist", "Mix", 3);
+    var saved = new SavedItems();
+    saved.Add(new PlaylistItem("Mix", "Site", "a", "https://x/a", 1), @"C:\Mix\a.mp4");
+    saved.Add(new PlaylistItem("Mix", "Site", "c", "https://x/c", 3), @"C:\Mix\c.mp4");
+    var plan = Plan("""
+        {"_type": "playlist", "id": "Mix", "title": "Mix", "entries": [
+          {"_type": "url", "url": "https://x/a"}, {"_type": "url", "url": "https://x/b"}, {"_type": "url", "url": "https://x/c"}]}
+        """, saved);
+    var (session, staging, output) = NewSession(Request(playlist: true), plan: plan);
+    Finished(session, staging, "00001.mp4", "b", 2, 3, url: "https://x/b");
+    Equal(@"Mix\002 - b.mp4", string.Join('|', Files(output)), "at once: it is known to be a playlist");
+    ListEnd(session, staging, "playlist", "Mix", 3, """[{"id":"b"}]""");
     session.Close();
-    var result = session.Result(0, new[] { "x" });
+    var result = session.Result(0);
     Check(result is { Saved: 1, Total: 1, Skipped: 2 } && result.IsComplete(true), "count");
     Equal("✓ Done · 2 already there", result.Status(true), "status");
-    var saved = PlaylistRecord.Read(PlaylistRecord.PathFor(Request(playlist: true) with { OutputFolder = output }), output);
-    Equal(Path.Combine(output, "Mix", "002 - b.mp4"), saved["site b"], "written down");
+    var written = PlaylistRecord.Read(PlaylistRecord.PathFor(Request(playlist: true) with { OutputFolder = output }), output);
+    Equal(Path.Combine(output, "Mix", "002 - b.mp4"), written.Find("Mix", "https://x/b", "b", 1), "written down");
 
-    var (all, _, _) = NewSession(Request(playlist: true));
-    all.OnLine("[download] Downloading playlist: Mix");
-    all.OnLine("[download] a: Song a has already been recorded in the archive");
-    ListEnd(all, "playlist", "Mix", 1);
-    all.Close();
-    var nothing = all.Result(0, new[] { @"C:\Mix\a.mp4" });
+    var (all, _, _) = NewSession(Request(playlist: true), plan: Plan("""{"_type": "playlist", "id": "Mix", "title": "Mix", "entries": [{"_type": "url", "url": "https://x/a"}]}""", saved));
+    var nothing = all.Result(0);
     Equal("✓ Nothing new · 1 already there", nothing.Status(true), "nothing new");
     Equal(@"C:\Mix\a.mp4", nothing.Path, "something to show");
 });
@@ -717,13 +959,12 @@ Test("The result tells how many were skipped", () =>
 Test("A playlist with failures says how many were saved", () =>
 {
     var (session, staging, _) = NewSession(Request(playlist: true));
-    session.OnLine("[download] Downloading playlist: Mix");
-    Finished(session, staging, "1.mp4", "a", 1, 3);
+    Finished(session, staging, "00001.mp4", "a", 1, 3);
     session.OnError("ERROR: [site] b: Video unavailable");
     session.OnError("ERROR: [site] c: Private video");
-    ListEnd(session, "playlist", "Mix", 3);
+    ListEnd(session, staging, "playlist", "Mix", 3, """[{"id":"a"}]""");
     session.Close();
-    var result = session.Result(1, Array.Empty<string>());
+    var result = session.Result(1);
     Equal("Saved 1 of 3", result.Status(true), "status");
     Equal("This video is unavailable or was removed.", result.Detail(true), "why");
 });

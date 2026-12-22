@@ -34,6 +34,10 @@ internal static class FileNames
         return Path.Combine(folder, Sanitize(name));
     }
 
+    /// <summary>True for a name as <see cref="For"/> gives it: a file, or a file in one folder.</summary>
+    internal static bool IsName(string name) =>
+        name.Split(Path.DirectorySeparatorChar) is { Length: 1 or 2 } parts && parts.All(p => p == Sanitize(p));
+
     /// <summary>
     /// Moves a file to <paramref name="folder"/> as name.ext, or as "name (2).ext", "name (3).ext"…
     /// when that is taken. Returns the final path.
