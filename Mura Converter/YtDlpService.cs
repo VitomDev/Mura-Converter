@@ -42,6 +42,8 @@ internal static class YtDlpService
     private static readonly string FfmpegPath = Path.Combine(ToolsDir, "ffmpeg.exe");
     // Partial downloads live here until they are finished and moved to the output folder.
     private static readonly string TempDir = Path.Combine(Path.GetTempPath(), "MuraConverter");
+    // Where each running yt-dlp unpacks itself. The one of a preview may be there while the queue cleans.
+    private static readonly HashSet<string> InUse = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Deletes what canceled or failed downloads left behind. Only call it while nothing is downloading.
@@ -55,12 +57,18 @@ internal static class YtDlpService
             foreach (var file in Directory.GetFiles(TempDir))
                 TryDelete(() => File.Delete(file));
             // Finished downloads that could not be moved are not leftovers.
-            foreach (var folder in Directory.GetDirectories(TempDir).Where(f => !Deliveries.HasPending(f)))
+            foreach (var folder in Directory.GetDirectories(TempDir).Where(f => !Deliveries.HasPending(f) && !IsInUse(f)))
                 TryDelete(() => Directory.Delete(folder, recursive: true));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             // Try again next time.
+        }
+
+        static bool IsInUse(string folder)
+        {
+            lock (InUse)
+                return InUse.Contains(folder);
         }
 
         static void TryDelete(Action delete)
@@ -925,6 +933,30 @@ internal static class YtDlpService
         Action<string> onError,
         CancellationToken cancellationToken)
     {
+        // yt-dlp unpacks itself on every run, and leaves that behind when it is stopped.
+        var temp = Path.Combine(TempDir, "run-" + Guid.NewGuid().ToString("N")[..12]);
+        lock (InUse)
+            InUse.Add(temp);
+        try
+        {
+            Directory.CreateDirectory(temp);
+            return await RunAsync(arguments, temp, onOutput, onError, cancellationToken);
+        }
+        finally
+        {
+            await Task.Run(() => Deliveries.DeleteFolder(temp), CancellationToken.None);
+            lock (InUse)
+                InUse.Remove(temp);
+        }
+    }
+
+    private static async Task<int> RunAsync(
+        IEnumerable<string> arguments,
+        string temp,
+        Action<string> onOutput,
+        Action<string> onError,
+        CancellationToken cancellationToken)
+    {
         var startInfo = new ProcessStartInfo
         {
             FileName = YtDlpPath,
@@ -939,6 +971,7 @@ internal static class YtDlpService
         startInfo.Environment["PYTHONIOENCODING"] = "utf-8";
         startInfo.Environment["PYTHONUTF8"] = "1";
         startInfo.Environment["PATH"] = CurrentPath();
+        startInfo.Environment["TEMP"] = startInfo.Environment["TMP"] = temp;
 
         // The user's own yt-dlp settings could change names, folders or formats behind Mura's back.
         startInfo.ArgumentList.Add("--ignore-config");
