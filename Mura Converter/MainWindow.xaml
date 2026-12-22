@@ -610,6 +610,12 @@
                                                     <Button Content="&#xE72C;" ToolTip="Retry" Style="{StaticResource IconButtonStyle}"
                                                             Visibility="{Binding CanRetry, Converter={StaticResource BoolToVis}}"
                                                             Click="QueueItemRetry_Click"/>
+                                                    <Button Content="&#xE74E;" ToolTip="Save in another folder" Style="{StaticResource IconButtonStyle}"
+                                                            Visibility="{Binding IsKept, Converter={StaticResource BoolToVis}}"
+                                                            Click="QueueItemSave_Click"/>
+                                                    <Button Content="&#xE74D;" ToolTip="Discard this download" Style="{StaticResource IconButtonStyle}"
+                                                            Visibility="{Binding IsKept, Converter={StaticResource BoolToVis}}"
+                                                            Click="QueueItemDiscard_Click"/>
                                                     <Button Content="&#xE838;" ToolTip="Show file" Style="{StaticResource IconButtonStyle}"
                                                             Visibility="{Binding CanShowFile, Converter={StaticResource BoolToVis}}"
                                                             Click="QueueItemShow_Click"/>

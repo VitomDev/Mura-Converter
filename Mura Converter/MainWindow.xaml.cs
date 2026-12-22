@@ -150,6 +150,14 @@ public partial class MainWindow : Window
         Close();
     }
 
+    private void StopEverything()
+    {
+        closing.Cancel();
+        previewCts?.Cancel();
+        foreach (var item in queue.Where(i => i.IsActive).ToList())
+            item.Cancellation.Cancel();
+    }
+
     private void RestoreWindow()
     {
         quietMode = false;
@@ -995,24 +1003,105 @@ public partial class MainWindow : Window
             recoveryWork = Task.Run(() => YtDlpService.RecoverDeliveries(closing.Token));
             foreach (var file in await recoveryWork)
             {
-                var request = new DownloadRequest("", MediaKind.Video, default, default, 0, false, null, null, file.Folder);
-                var item = new QueueItem(request, file.Title) { FilePath = file.Path, State = QueueState.Done };
-                item.Status = file.Error == null ? "✓ Saved now, it was pending" : "Still not saved";
-                item.Detail = file.Error == null
-                    ? Path.GetFileName(file.Path)
-                    : $"{YtDlpService.FriendlyError(file.Error)} The file is safe in {file.Path}. Mura will try again the next time it opens.";
-                item.Error = item.Detail;
-                queue.Add(item);
+                if (file.Error != null)
+                {
+                    AddKept(new KeptFile(file.Path, file.Error, file.Title), file.Folder);
+                    Announce("A download is still not saved", $"{file.Title}\n{YtDlpService.FriendlyError(file.Error)}", isError: true);
+                    continue;
+                }
+                queue.Add(new QueueItem(RequestFor(file.Folder), file.Title)
+                {
+                    FilePath = file.Path,
+                    State = QueueState.Done,
+                    Status = "✓ Saved now, it was pending",
+                    Detail = Path.GetFileName(file.Path),
+                });
                 RefreshQueuePanel();
-                if (file.Error == null)
-                    Announce("✓ A pending download was saved", file.Path);
-                else
-                    Announce("A download is still not saved", $"{file.Title}\n{item.Detail}", isError: true);
+                Announce("✓ A pending download was saved", file.Path);
             }
         }
         catch (Exception ex)
         {
             ErrorLog.Write(ex);
+        }
+    }
+
+    // For items of the list that are not a download.
+    private static DownloadRequest RequestFor(string folder) => new("", MediaKind.Video, default, default, 0, false, null, null, folder);
+
+    /// <summary>Shows a finished file that is still in the private folder. Without a folder it is a whole list that can't be read.</summary>
+    private void AddKept(KeptFile file, string folder)
+    {
+        var item = new QueueItem(RequestFor(folder), file.Title) { State = QueueState.Done };
+        if (folder.Length > 0)
+        {
+            ShowKept(item, file);
+        }
+        else
+        {
+            item.FilePath = file.Path;
+            item.Status = "Still not saved";
+            item.Detail = item.Error = $"{file.Error} Its files were not touched: they are in {file.Path}.";
+        }
+        queue.Add(item);
+        RefreshQueuePanel();
+    }
+
+    private static void ShowKept(QueueItem item, KeptFile file)
+    {
+        item.FilePath = item.KeptPath = file.Path;
+        item.Status = "Not saved yet";
+        item.Detail = item.Error = file.Detail;
+    }
+
+    private async void QueueItemSave_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is not QueueItem { KeptPath: { } path } item)
+            return;
+        var dialog = new OpenFolderDialog { Title = "Folder for this download" };
+        if (dialog.ShowDialog(this) != true)
+            return;
+
+        // Its buttons are out of the way meanwhile.
+        item.KeptPath = null;
+        item.FilePath = null;
+        item.Status = "Saving…";
+        item.Detail = null;
+        try
+        {
+            var saved = await Task.Run(() => Deliveries.SendTo(path, dialog.FolderName, closing.Token));
+            item.FilePath = saved;
+            item.Status = "✓ Saved";
+            item.Detail = Path.GetFileName(saved);
+            item.Error = null;
+        }
+        catch (OperationCanceledException)
+        {
+            // Mura is closing.
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.Write(ex);
+            ShowKept(item, new KeptFile(path, ex.Message, item.Title));
+        }
+    }
+
+    private async void QueueItemDiscard_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is not QueueItem { KeptPath: { } path } item ||
+            MessageBox.Show(this, $"Delete “{item.Title}”? It is only in Mura's private folder, and it can't be recovered.",
+                "Mura Converter", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
+            return;
+        try
+        {
+            await Task.Run(() => Deliveries.Discard(path));
+            queue.Remove(item);
+            RefreshQueuePanel();
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.Write(ex);
+            SetHint("Could not discard it: " + FirstLine(ex.Message));
         }
     }
 
@@ -1058,7 +1147,7 @@ public partial class MainWindow : Window
             var whole = item.Request.WholePlaylist;
             var complete = result.IsComplete(whole);
             item.FilePath = result.Path;
-            item.State = QueueState.Done;
+            item.State = result.Canceled ? QueueState.Canceled : QueueState.Done;
             item.IsIndeterminate = false;
             item.Percent = 100;
             item.Status = result.Status(whole);
@@ -1066,6 +1155,15 @@ public partial class MainWindow : Window
             // The whole text is in the tooltip, as the line may be cut.
             item.Error = complete ? null
                 : string.Join('\n', new[] { item.Detail }.Concat(result.Errors.Take(10).Select(FirstLine)).Where(t => !string.IsNullOrEmpty(t)).Distinct());
+            // The files that could not be saved get their own buttons.
+            if (result.Kept.Count == 1 && result.Saved == 0)
+                item.KeptPath = result.Kept[0].Path;
+            else
+                foreach (var file in result.Kept)
+                    AddKept(file, item.Request.OutputFolder);
+
+            if (result.Canceled)
+                return;
             if (complete)
                 Announce("✓ Download complete", whole ? $"{item.Title}\n{item.Status}" : Path.GetFileName(result.Path));
             else
@@ -1122,7 +1220,7 @@ public partial class MainWindow : Window
 
     private void QueueItemShow_Click(object sender, RoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.DataContext is not QueueItem { FilePath: { } path } || !File.Exists(path))
+        if ((sender as FrameworkElement)?.DataContext is not QueueItem { FilePath: { } path } || !Path.Exists(path))
             return;
         try
         {
@@ -1237,9 +1335,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        foreach (var item in queue.Where(i => i.IsActive))
-            item.Cancellation.Cancel();
-        closing.Cancel();
+        StopEverything();
         // A moment to stop yt-dlp and leave no half copies. If it takes longer nothing is lost: a file
         // only gets its final name when it is whole, and the next session delivers what is pending.
         try
